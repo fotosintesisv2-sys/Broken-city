@@ -1,0 +1,23 @@
+{
+  "name": "wa-bot-lite",
+  "version": "4.0.0",
+  "private": true,
+  "description": "Bot WA v4 Lite — downloader, sticker (termasuk sticker bersuara), edit gambar/video",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@hapi/boom": "10.0.1",
+    "axios": "1.22.0",
+    "baileys": "7.0.1",
+    "form-data": "4.0.6",
+    "malvin-btns": "1.2.0",
+    "pino": "10.4.0",
+    "qrcode-terminal": "0.12.0",
+    "yt-search": "2.13.1"
+  }
+}

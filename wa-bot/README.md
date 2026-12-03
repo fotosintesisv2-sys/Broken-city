@@ -6,20 +6,44 @@ Fitur hiburan (game, ramalan, joke), dev tools, dan utilitas kecil sudah dihapus
 
 ## Cara pasang
 
+### A. VPS Ubuntu/Debian (Oracle / Google Cloud) — 1 perintah
+
 ```bash
-# 1. Taruh bot.js di folder bot lama (yang udah ada node_modules & folder auth/)
-# 2. Bikin file .env dari contoh, lalu isi API key lu
-cp .env.example .env
-nano .env
-# 3. Jalanin seperti biasa
+git clone https://github.com/fotosintesisv2-sys/Broken-city.git
+cd Broken-city/wa-bot
+bash install.sh      # run 1: pasang semua + bikin .env
+nano .env            # isi API key + PAIRING_NUMBER
+bash install.sh      # run 2: jalanin bot 24 jam via pm2
+pm2 logs wabot       # ambil pairing code di sini
+```
+
+`install.sh` masang: Node.js 22, ffmpeg, ImageMagick, yt-dlp (binary resmi),
+dependency npm (versi dikunci di `package.json`), pm2, dan swap 2 GB kalau RAM
+< 2 GB. Bot dijalanin pm2 (`ecosystem.config.js`): auto-restart kalau crash
+atau RAM > 600 MB. Jalanin perintah `sudo env PATH=...` yang dicetak
+`pm2 startup` biar bot nyala lagi setelah VPS reboot.
+
+**Login:** isi `PAIRING_NUMBER` di `.env` → bot nyetak pairing code (mis.
+`ABCD-1234`) di `pm2 logs wabot` → di HP: WA › Perangkat tertaut › Tautkan
+perangkat › *Tautkan dengan nomor telepon*. Gak perlu scan QR dari layar SSH.
+
+**Pindah dari Termux:** bisa salin folder `auth/` dari HP ke VPS (gak perlu
+login ulang), **tapi matiin dulu bot di Termux** — 1 sesi `auth/` yang jalan di
+2 tempat bakal saling nendang (disconnect terus).
+
+Perintah pm2 berguna: `pm2 restart wabot`, `pm2 stop wabot`, `pm2 logs wabot`.
+
+### B. Termux / folder bot lama
+
+```bash
+cp .env.example .env && nano .env
+npm install          # kalau node_modules belum ada
 node bot.js
 ```
 
-Dependency **sama persis** dengan versi lama (`baileys`, `malvin-btns`,
-`@hapi/boom`, `pino`, `qrcode-terminal`, `yt-search`, `axios`, `form-data`),
-kecuali `jimp` yang sekarang gak di-load lagi (dulu di-`require` tapi gak pernah
-dipakai — cuma makan RAM). Butuh juga `ffmpeg`, `ffprobe`, `yt-dlp`, dan
-ImageMagick (buat `.tovid`).
+Dependency **sama** dengan versi lama, kecuali `jimp` yang sekarang gak di-load
+lagi (dulu di-`require` tapi gak pernah dipakai — cuma makan RAM). Butuh juga
+`ffmpeg`, `ffprobe`, `yt-dlp`, dan ImageMagick (buat `.tovid`).
 
 > Semua API key sekarang dibaca dari `.env`, **bukan** ditulis di `bot.js`,
 > jadi `bot.js` aman di-push ke GitHub. `.env` sudah masuk `.gitignore`.
@@ -54,17 +78,15 @@ Koyeb (sekarang wajib kartu + scale-to-zero), Railway (cuma trial 30 hari).
 cookies YouTube — simpan di `~/yt_cookies.txt` (sudah didukung bot). TikTok/IG/FB
 biasanya aman.
 
-### Jalan 24 jam di VPS (pm2)
+### Hosting dari GitHub?
 
-```bash
-# Node.js 22 (versi apt bawaan Ubuntu terlalu lama buat Baileys 7)
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt install -y nodejs ffmpeg imagemagick
-# yt-dlp versi resmi (binary), taruh di folder yang bisa di-update bot sendiri
-mkdir -p ~/.local/bin && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o ~/.local/bin/yt-dlp
-chmod a+rx ~/.local/bin/yt-dlp && echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-sudo npm i -g pm2
-pm2 start bot.js --name wabot --max-memory-restart 600M
-pm2 save && pm2 startup     # auto-nyala lagi kalau VPS reboot
-pm2 logs wabot              # scan QR pertama kali di sini
-```
+GitHub **gak punya** hosting gratis yang cocok buat bot WA 24 jam:
+
+- **GitHub Pages** cuma file statis (HTML/CSS/JS) — gak bisa jalanin Node.js.
+- **Codespaces** mati otomatis kalau idle (default 30 menit) & jatah gratis per
+  bulan terbatas jam-nya.
+- **GitHub Actions** tiap job maksimal 6 jam, dan ToS-nya bukan buat hosting
+  terus-menerus; folder `auth/` (sesi login WA) juga harus disimpen di luar repo.
+
+Jadi GitHub dipakai buat **nyimpen kode** aja; jalanin botnya di VPS di atas
+pakai `install.sh` (tinggal `git clone` + `git pull` kalau ada update).

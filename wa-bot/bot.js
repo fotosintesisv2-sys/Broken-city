@@ -3533,7 +3533,9 @@ async function startBot() {
     // Pegang CPU wake lock via Termux:API biar proses gak di-throttle Android
     // pas Termux di-minimize (butuh app Termux:API + `pkg install termux-api`).
     // Best-effort — kalau gagal (termux-api belum ada), bot tetap jalan normal.
-    if (!wakeLockDone) {
+    // Cuma dijalanin di Termux (di VPS/PC perintah ini gak ada).
+    const isTermux = !!process.env.TERMUX_VERSION || String(process.env.PREFIX || '').includes('com.termux');
+    if (!wakeLockDone && isTermux) {
         wakeLockDone = true;
         exec('termux-wake-lock', (err) => {
             if (err) console.log('⚠️ termux-wake-lock gagal (cek: app Termux:API kepasang & `pkg install termux-api`):', err.message);
@@ -3645,8 +3647,24 @@ async function startBot() {
         cacheClearTimer = setInterval(() => clearCache({ isStartup: false }), CACHE_CLEAR_INTERVAL_MS);
     };
 
+    // Login pakai pairing code (tanpa scan QR) kalau PAIRING_NUMBER diisi di .env.
+    // Berguna di VPS: QR di terminal SSH susah di-scan pakai HP yang sama.
+    const pairingNumber = env('PAIRING_NUMBER').replace(/\D/g, '').replace(/^0/, '62'); // 08xx → 628xx
+    let pairingRequested = false;
+
     sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
-        if (qr) { qrcode.generate(qr, { small: true }); console.log('📱 Scan QR!'); }
+        if (qr) {
+            if (pairingNumber && !sock.authState.creds.registered) {
+                if (!pairingRequested) {
+                    pairingRequested = true;
+                    sock.requestPairingCode(pairingNumber)
+                        .then(code => console.log(`🔑 Pairing code: ${code?.match(/.{1,4}/g)?.join('-') || code}\n   WA > Perangkat tertaut > Tautkan perangkat > Tautkan dengan nomor telepon`))
+                        .catch(e => { pairingRequested = false; console.log('⚠️ Gagal minta pairing code:', e.message); });
+                }
+            } else {
+                qrcode.generate(qr, { small: true }); console.log('📱 Scan QR!');
+            }
+        }
         if (connection === 'close') {
             stopWatchdog();
             stopCacheClearSchedule();
