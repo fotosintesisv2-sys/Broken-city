@@ -3603,10 +3603,26 @@ let cacheClearedBoot = false; // guard biar clearCache(startup) cuma sekali pas 
 // format baru WA, mis. sticker bersuara, langsung dari pesan aslinya).
 const rawMsgCache = new Map();
 const RAW_MSG_MAX = 300;
+// Pesan "anak" yang nempel ke pesan lain (messageContextInfo.messageAssociation),
+// di-index per id pesan induk — WA pakai ini buat album, motion photo, dll., dan
+// kemungkinan juga buat suara sticker bersuara.
+const rawChildIndex = new Map();
 function rawMsgPut(msg) {
     if (!msg?.key?.id) return;
     rawMsgCache.set(msg.key.id, msg);
     if (rawMsgCache.size > RAW_MSG_MAX) rawMsgCache.delete(rawMsgCache.keys().next().value);
+    const m = msg.message || {};
+    const assoc = m.messageContextInfo?.messageAssociation
+               || Object.values(m).find(v => v && typeof v === 'object' && v.messageContextInfo?.messageAssociation)?.messageContextInfo?.messageAssociation;
+    const parentId = assoc?.parentMessageKey?.id;
+    if (parentId || m.associatedChildMessage) {
+        console.log(`[ASSOC] pesan ${msg.key.id} → induk ${parentId || '-'} | tipe ${assoc?.associationType ?? '-'} | isi: ${Object.keys(m).join(', ')}`);
+    }
+    if (parentId) {
+        if (!rawChildIndex.has(parentId)) rawChildIndex.set(parentId, []);
+        rawChildIndex.get(parentId).push(msg);
+        if (rawChildIndex.size > RAW_MSG_MAX) rawChildIndex.delete(rawChildIndex.keys().next().value);
+    }
 }
 // JSON pesan: field biner dipendekin, Long jadi string.
 function dumpMsgJson(obj) {
@@ -4491,6 +4507,15 @@ async function startBot() {
                 const src  = full ? full.message : ci.quotedMessage;
                 const json = dumpMsgJson(src || {});
                 console.log(`[INSPECT] ${ci.stanzaId} (${full ? 'pesan asli' : 'salinan quote'}):\n${json}`);
+                // Pesan anak yang nempel ke pesan ini (kalau bot nerima pesan aslinya secara live).
+                const kids = rawChildIndex.get(ci.stanzaId) || [];
+                if (kids.length) {
+                    const kj = dumpMsgJson(kids.map(k => k.message));
+                    console.log(`[INSPECT] ${kids.length} pesan anak:\n${kj}`);
+                    await balas(`🧷 *${kids.length} pesan anak nempel ke pesan ini*\n\n\`\`\`${kj.slice(0, 3500)}\`\`\``);
+                } else if (full) {
+                    await balas('🧷 Gak ada pesan anak (messageAssociation) yang nempel ke pesan ini.');
+                }
                 // Kalau pesannya media, download & bedah isinya juga.
                 const mediaType = ['stickerMessage', 'imageMessage', 'videoMessage', 'audioMessage', 'documentMessage'].find(k => src?.[k]?.mediaKey);
                 if (mediaType) {
