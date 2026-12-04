@@ -58,6 +58,9 @@ const env = (k, def = '') => (process.env[k] ?? def).trim();
 const CFG = {
     GROQ_KEY:     env('GROQ_KEY'),                       // .ai / .magi / fallback .ocr
     GROQ_MODEL:   env('GROQ_MODEL', 'openai/gpt-oss-120b'),
+    // Model Groq yang bisa baca gambar (.magi + foto, fallback .ocr).
+    // qwen/qwen3.6-27b udah dihapus Groq ("does not exist") — dicek Des 2026.
+    GROQ_VISION_MODEL: env('GROQ_VISION_MODEL', 'qwen/qwen3.8-27b'),
     RAPIDAPI_KEY: env('RAPIDAPI_KEY'),                   // .ig tier 1
     // SocialKit (socialkit.dev) — fallback downloader Instagram kalau RapidAPI kena limit
     SOCIALKIT_KEY: env('SOCIALKIT_KEY'),
@@ -67,6 +70,7 @@ const CFG = {
     REMOVEBG_KEY:   env('REMOVEBG_KEY'),
     REMOVEBG_KEY_2: env('REMOVEBG_KEY_2'),
     SS_API_KEY:   env('SS_API_KEY'),                     // screenshotapi.net (.ss metode 1)
+    GIPHY_KEY:    env('GIPHY_KEY'),   // .pinvid & .stickerly (developers.giphy.com, gratis)
     PIXABAY_KEY:  env('PIXABAY_KEY'),                    // .img metode 1 (opsional)
     // Spotify — TIDAK butuh akun developer / Premium. Cuma batasin jumlah lagu
     // per album/playlist biar gak nge-spam chat & gak kena rate-limit YouTube.
@@ -203,13 +207,35 @@ const shQ = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 // teks user yang ditempel ke filter drawtext ffmpeg.
 const shellSafeText = (t) => String(t || '').replace(/["`$\\]/g, '');
 
+// Teks user buat drawtext ffmpeg ditulis ke file sementara lalu dibaca lewat
+// textfile=...:expansion=none. Dengan cara ini teks gak lewat shell maupun parser
+// filter ffmpeg sama sekali, jadi tampil PERSIS seperti yang diketik — dulu teks
+// yang ada "%" atau ":" diam-diam gak ke-render (gambar balik tanpa teks).
+// Wajib clean() file-nya setelah ffmpeg selesai.
+const drawTextFile = (t) => { const p = tmp('txt'); fs.writeFileSync(p, String(t ?? '')); return p; };
+const dtText = (file) => `textfile='${file}':expansion=none`;
+
 const cmd = (c) => new Promise((res, rej) =>
     exec(c, { maxBuffer: 200 * 1024 * 1024 }, (e, o, er) => e ? rej(new Error(er || e.message)) : res(o.trim()))
 );
 
+// Pesan error ffmpeg/ffprobe dimulai banner versi & konfigurasi build yang panjang;
+// error aslinya ada di baris-baris TERAKHIR. Ambil itu aja buat dikirim ke user.
+const ffErr = (e) => {
+    const lines = String(e?.message || e || '').split('\n').map(l => l.trim()).filter(Boolean);
+    return (lines.slice(-2).join(' | ') || 'error tidak diketahui').slice(0, 300);
+};
+
 const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
 // Normalize nomor: buang @domain, device suffix ':N', dan prefix 62 jika ada
+// Bagian user dari JID apa adanya (TANPA buang 62) — buat ditampilkan / dipakai
+// di teks mention. normNum() sengaja buang 62 buat perbandingan, jadi gak boleh
+// dipakai buat tampilan: "+8123..." itu nomor yang salah, dan "@8123..." gak
+// nyambung ke mention 628123...@s.whatsapp.net.
+const jidUser = (j) => String(j || '').split('@')[0].split(':')[0];
+const fmtJidNum = (j) => String(j || '').endsWith('@lid') ? `${jidUser(j)} (LID)` : `+${jidUser(j)}`;
+
 function normNum(jidOrNum) {
     if (!jidOrNum) return '';
     let n = String(jidOrNum).split('@')[0].split(':')[0];
@@ -292,7 +318,7 @@ async function groqChat(messages) {
 // Alasan: Groq free tier 6000 RPM vs OpenRouter ~20 RPM → tidak 429
 const GROQ_MODELS = {
     TEXT:   'openai/gpt-oss-120b',              // Groq, pengganti llama-3.3-70b-versatile (deprecated 16 Agu 2026)
-    VISION: 'qwen/qwen3.6-27b',                 // Groq, pengganti llama-3.2-11b-vision-preview (deprecated), support image input
+    VISION: CFG.GROQ_VISION_MODEL,              // Groq, support image input (atur lewat GROQ_VISION_MODEL di .env)
     HAKIM:  'openai/gpt-oss-120b',               // sama dengan TEXT
 };
 
@@ -1306,12 +1332,59 @@ async function dlSpotify(url) {
 //  WEBSITE SCREENSHOT
 // ============================================================
 
+// ============================================================
+//  AKSI MEMBER GRUP (add / remove / promote / demote)
+// ============================================================
+// sock.groupParticipantsUpdate GAK throw kalau WA nolak per-orang — hasilnya cuma
+// status per participant ({ status: '200' | kode error }, lihat lib/Socket/groups.js
+// Baileys). Dulu status itu diabaikan, jadi .add/.kick/.promote dll bilang "berhasil"
+// padahal ditolak WA. Helper ini throw kalau ada yang gagal.
+const GROUP_ACT_HINT = {
+    '403': 'kemungkinan privasi orangnya, atau bot belum admin',
+    '408': 'kemungkinan baru keluar dari grup',
+    '409': 'kemungkinan sudah ada di grup',
+};
+async function groupAct(sock, gid, jids, action) {
+    const res  = await sock.groupParticipantsUpdate(gid, jids, action);
+    const fail = (res || []).filter(r => String(r.status) !== '200');
+    if (fail.length) {
+        const det = fail.map(f => `${String(f.jid || '').split('@')[0]} (kode ${f.status}${GROUP_ACT_HINT[f.status] ? ', ' + GROUP_ACT_HINT[f.status] : ''})`).join('; ');
+        throw new Error(`ditolak WhatsApp: ${det}`);
+    }
+    return res;
+}
+
+// ============================================================
+//  GIPHY (.pinvid, .stickerly) — butuh API key sendiri (gratis)
+// ============================================================
+const GIPHY_KEY_MSG =
+    '⚠️ Fitur ini butuh *GIPHY_KEY* di file .env.\n\n' +
+    '1. Daftar gratis di developers.giphy.com\n' +
+    '2. Create an App → API → salin API key\n' +
+    '3. Isi GIPHY_KEY=... di .env, lalu restart bot';
+
+async function giphySearch(kind, q) {   // kind: 'gifs' | 'stickers'
+    const r = await axios.get(`https://api.giphy.com/v1/${kind}/search`, {
+        params: { api_key: CFG.GIPHY_KEY, q, limit: 10, rating: 'g' },
+        timeout: 15000,
+    });
+    return r.data?.data || [];
+}
+
+function giphyErr(e) {
+    const st = e.response?.status;
+    if (st === 401 || st === 403) return 'GIPHY_KEY ditolak Giphy (salah / di-banned). Cek lagi key-nya.';
+    if (st === 429) return 'Limit Giphy habis, coba lagi nanti.';
+    return ffErr(e);
+}
+
 async function screenshotWeb(rawUrl) {
     const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : 'https://' + rawUrl;
 
     const methods = [
         // Method 1: screenshotapi.net — dengan API key, paling reliable, support JS
         async () => {
+            if (!CFG.SS_API_KEY) throw new Error('SS_API_KEY kosong');
             const r = await axios.get(
                 `https://shot.screenshotapi.net/screenshot?token=${CFG.SS_API_KEY}&url=${encodeURIComponent(url)}&width=1280&height=900&output=image&file_type=jpg&wait_for_event=load`,
                 {
@@ -1324,10 +1397,12 @@ async function screenshotWeb(rawUrl) {
             if (!r.data || r.data.length < 5000) throw new Error('Screenshot terlalu kecil');
             return r.data;
         },
-        // Method 2: thum.io — cepat buat site statis, no key
+        // Method 2: thum.io — cepat buat site statis, no key.
+        // URL target ditempel APA ADANYA di path (cuma spasi/unicode yang di-encode):
+        // versi encodeURIComponent dulu selalu ditolak thum.io dengan HTTP 400.
         async () => {
             const r = await axios.get(
-                `https://image.thum.io/get/width/1280/crop/900/noanimate/allowJPG/${encodeURIComponent(url)}`,
+                `https://image.thum.io/get/width/1280/crop/900/noanimate/allowJPG/${encodeURI(url)}`,
                 {
                     responseType: 'arraybuffer',
                     timeout: 45000,
@@ -1338,19 +1413,8 @@ async function screenshotWeb(rawUrl) {
             if (!r.data || r.data.length < 5000) throw new Error('Screenshot terlalu kecil');
             return r.data;
         },
-        // Method 3: screenshotmachine.com — fallback no key
-        async () => {
-            const r = await axios.get(
-                `https://api.screenshotmachine.com?device=desktop&dimension=1280x900&format=jpg&url=${encodeURIComponent(url)}`,
-                {
-                    responseType: 'arraybuffer',
-                    timeout: 45000,
-                    headers: { 'User-Agent': 'Mozilla/5.0' },
-                }
-            );
-            if (!r.data || r.data.length < 5000) throw new Error('Screenshot terlalu kecil');
-            return r.data;
-        },
+        // (screenshotmachine.com dihapus: tanpa API key dia balikin gambar
+        //  "Missing key" berstatus 200, yang dulu malah dikirim ke user.)
         // Method 4: WordPress mshots — last resort
         async () => {
             const r = await axios.get(
@@ -3463,6 +3527,19 @@ const fmtUptime = (sec) => {
     return h ? `${h}j ${m}m` : `${m}m`;
 };
 
+// Peta "kata command" → cara pakai, diambil dari MENU_SECTIONS. Dipakai sebagai
+// balasan terakhir kalau command dikenal tapi gak ada handler yang jalan (argumen
+// kurang, media gak dikirim, bukan admin, dll) — dulu bot diem aja di kasus itu.
+const MENU_USAGE = new Map();
+for (const sec of MENU_SECTIONS) {
+    for (const [usage, desc] of sec.items) {
+        for (const part of usage.split(' / ')) {
+            const word = part.trim().split(/\s+/)[0].toLowerCase();
+            if (word.startsWith('.') && !MENU_USAGE.has(word)) MENU_USAGE.set(word, { usage, desc, sec: sec.key });
+        }
+    }
+}
+
 function findMenuSection(sub) {
     const k = String(sub || '').toLowerCase();
     return MENU_SECTIONS.find(sec => sec.key === k || sec.alias.includes(k)) || null;
@@ -3764,10 +3841,13 @@ async function startBot() {
                 } catch (e) { console.log('⚠️ [BTN] Gagal parse paramsJson tombol:', e.message); }
             }
 
-            const text    = buttonReplyId || mc.conversation || mc.extendedTextMessage?.text || '';
-            const lower   = text.toLowerCase().trim();
             const capRaw  = (mcEffective.imageMessage?.caption || mcEffective.videoMessage?.caption || mc.imageMessage?.caption || mc.videoMessage?.caption || mc.documentMessage?.caption || '').trim();
             const capLow  = capRaw.toLowerCase().trim();
+            // Caption foto/video ikut dihitung sebagai teks command, biar semua command
+            // media bisa dipakai 2 cara: kirim media + caption, ATAU reply media + ketik.
+            // (Dulu cuma sebagian command yang ngecek caption — sisanya diem aja.)
+            const text    = buttonReplyId || mc.conversation || mc.extendedTextMessage?.text || capRaw || '';
+            const lower   = text.toLowerCase().trim();
 
             const isImage    = !!mcEffective.imageMessage;
             const isVideo    = !!mcEffective.videoMessage;
@@ -3784,11 +3864,13 @@ async function startBot() {
             // ---- Sender identification (robust terhadap LID & multi-device) ----
             // msg.key.participant bisa berupa JID biasa (62xxx@s.whatsapp.net)
             // ATAU LID (xxxxxxx@lid) di WhatsApp Business / fitur privasi grup baru.
-            // contextInfo kadang punya participant dalam format berbeda — kita cek semua sumber.
-            const rawSenderJid =
-                msg.key.participant ||
-                mc.extendedTextMessage?.contextInfo?.participant ||
-                jidChat;
+            // PENTING: contextInfo.participant itu PENULIS PESAN YANG DI-REPLY, bukan
+            // pengirim — jangan pernah dipakai di sini. Dulu dipakai sebagai fallback,
+            // akibatnya di DM orang asing yang nge-reply pesan bot dianggap "bot/owner".
+            // Pesan fromMe di DM gak punya participant → pengirimnya akun bot sendiri.
+            const rawSenderJid = msg.key.fromMe
+                ? (msg.key.participant || sock.user?.id || jidChat)
+                : (msg.key.participant || jidChat);
 
             const senderNum = normNum(rawSenderJid);
             const ownerNum  = normNum(CFG.OWNER_NUMBER);
@@ -3822,6 +3904,15 @@ async function startBot() {
             };
 
             const balas      = async (teks) => { const s = await sock.sendMessage(jidChat, { text: teks }, { quoted: msg }); logBot(s); };
+
+            // Target command grup: @mention dulu, kalau gak ada → penulis pesan yang di-reply.
+            // (mentionedJid hasil decode protobuf selalu array — kosong pun tetap [] yang
+            // truthy — jadi pola `mentionedJid || [participant]` gak pernah jatuh ke reply.)
+            const targetsFromMsg = () => {
+                const ci = mc.extendedTextMessage?.contextInfo;
+                const m  = (ci?.mentionedJid || []).filter(Boolean);
+                return m.length ? m : (ci?.participant ? [ci.participant] : []);
+            };
 
             // ── MUTE GUARD — harus sebelum semua command ──────────────
             if (!global.mutedChats) global.mutedChats = new Set();
@@ -3937,7 +4028,7 @@ async function startBot() {
                         await cmd(
                             `ffmpeg -i "${filePath}" ` +
                             `-vcodec libx264 -b:v ${videoBr}k -preset ultrafast ` +
-                            `-vf "scale='min(854,iw)':'min(480,ih)':force_original_aspect_ratio=decrease" ` +
+                            `-vf "scale='min(854,iw)':'min(480,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2" ` +
                             `-acodec aac -b:a ${audioBr}k -ar 44100 ` +
                             `-movflags +faststart "${preComp}" -y`
                         );
@@ -3977,7 +4068,13 @@ async function startBot() {
                     if (uploadPath !== p) clean(p);
                 }
             };
-            const kirimAudio  = async (p) => { try { const s = await sock.sendMessage(jidChat, { audio: fs.readFileSync(p), mimetype: 'audio/mp4', fileName: 'audio.mp3' }, { quoted: msg }); logBot(s); } finally { clean(p); } };
+            // mimetype harus sesuai isi file: hampir semua audio bot ini MP3 (yt-dlp
+            // --audio-format mp3, .mp3, TikTok audio), dulu dilabeli audio/mp4.
+            const kirimAudio  = async (p) => {
+                const ext  = path.extname(p).toLowerCase();
+                const mime = ext === '.mp3' ? 'audio/mpeg' : (ext === '.ogg' || ext === '.opus') ? 'audio/ogg; codecs=opus' : 'audio/mp4';
+                try { const s = await sock.sendMessage(jidChat, { audio: fs.readFileSync(p), mimetype: mime, fileName: 'audio' + (ext || '.m4a') }, { quoted: msg }); logBot(s); } finally { clean(p); }
+            };
             const kirimGambar = async (p, cap = '') => { try { const s = await sock.sendMessage(jidChat, { image: fs.readFileSync(p), caption: cap }, { quoted: msg }); logBot(s); } finally { clean(p); } };
             const kirimSticker = async (p) => { try { const s = await sock.sendMessage(jidChat, { sticker: fs.readFileSync(p) }, { quoted: msg }); logBot(s); } finally { clean(p); } };
 
@@ -4079,7 +4176,7 @@ async function startBot() {
                     await cmd(ffmpegCmd(inp, out));
                     await send(out, inp);
                 } catch (e) {
-                    await balas(`⚠️ Gagal: ${e.message}`);
+                    await balas(`⚠️ Gagal: ${ffErr(e)}`);
                 } finally {
                     clean(inp, out);
                 }
@@ -4335,7 +4432,8 @@ async function startBot() {
                 const isLid = rawSenderJid.includes('@lid');
 
                 // Kalau LID: cari nomor HP dari pushName/participant data grup
-                let realNum   = isLid ? null : senderNum;
+                let realNum   = isLid ? null : senderNum;      // tanpa 62, buat perbandingan
+                let realJid   = isLid ? null : rawSenderJid;   // JID asli, buat tampilan
                 let lidVal    = isLid ? rawSenderJid : null;
                 let pushName  = msg.pushName || '';
 
@@ -4352,6 +4450,7 @@ async function startBot() {
                                 lidVal = me.id;
                             } else {
                                 realNum = normNum(me.id);
+                                realJid = me.id;
                                 // cari LID pasangannya kalau ada
                                 const lidMatch = meta.participants.find(p =>
                                     p.id.includes('@lid') && normNum(p.id) === realNum
@@ -4362,8 +4461,8 @@ async function startBot() {
                     } catch {}
                 }
 
-                const numDisplay = realNum  ? `+${realNum}`  : '_(tidak tersedia — WA Business/LID mode)_';
-                const numJid     = realNum  ? `${realNum}@s.whatsapp.net` : '_(tidak diketahui)_';
+                const numDisplay = realJid  ? `+${jidUser(realJid)}` : '_(tidak tersedia — WA Business/LID mode)_';
+                const numJid     = realJid  ? `${jidUser(realJid)}@s.whatsapp.net` : '_(tidak diketahui)_';
                 const lidDisplay = lidVal   ? lidVal         : '_(tidak tersedia — pakai nomor biasa)_';
 
                 await balas(
@@ -4496,7 +4595,9 @@ async function startBot() {
                         } catch {}
                     }
 
-                    const numDisplay = targetNum  ? `+${targetNum}` : '_(tidak tersedia — WA Business/LID)_';
+                    // targetNum hasil normNum (62 dibuang) — tampilkan dari JID asli kalau ada
+                    const numDisplay = targetJid && !targetJid.includes('@lid') ? `+${jidUser(targetJid)}`
+                                     : targetNum ? `+${targetNum}` : '_(tidak tersedia — WA Business/LID)_';
                     const jidDisplay = targetJid  ? targetJid       : '_(tidak diketahui)_';
                     const lidDisplay = targetLid  ? targetLid       : '_(tidak ada / pakai nomor biasa)_';
 
@@ -4927,43 +5028,25 @@ async function startBot() {
                 return;
             }
 
-            // .pinvid — cari & kirim video/GIF dari keyword via Tenor
+            // .pinvid — cari & kirim GIF dari keyword via Giphy (dikirim sebagai MP4 + gifPlayback).
+            // Dulu pakai Tenor API v1 — sekarang Tenor API sudah ditutup ("Tenor API is
+            // discontinued", HTTP 403), jadi command ini selalu gagal.
             if (lower.startsWith('.pinvid ')) {
                 const kw = text.slice(8).trim();
                 if (!kw) { await balas('Format: .pinvid [keyword]\nCth: .pinvid ishowspeed reaction'); return; }
-                await balas(`🎬 Nyari video: *${kw}*...`);
+                if (!CFG.GIPHY_KEY) { await balas(GIPHY_KEY_MSG); return; }
+                await balas(`🎬 Nyari GIF: *${kw}*...`);
                 try {
-                    let gifUrl = null;
-
-                    // Tenor v1 (lebih stabil)
-                    const tenorKeys = ['LIVDSRZULELA', 'LIVDSRZULELA'];
-                    for (const key of tenorKeys) {
-                        try {
-                            const r = await axios.get('https://g.tenor.com/v1/search', {
-                                params: { q: kw, key, limit: 5, media_filter: 'minimal', contentfilter: 'medium' },
-                                timeout: 12000,
-                            });
-                            const items = r.data?.results || [];
-                            gifUrl = items[0]?.media?.[0]?.gif?.url || items[0]?.media?.[0]?.tinygif?.url;
-                            if (gifUrl) break;
-                        } catch {}
-                    }
-
-                    // Fallback: YouTube search + kirim link
-                    if (!gifUrl) {
-                        const ytUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(kw)}`;
-                        await balas(`🎬 *${kw}*\n\nGIF tidak ditemukan. Coba cari di YouTube:\n${ytUrl}`);
-                        return;
-                    }
-
-                    const img = await axios.get(gifUrl, { responseType: 'arraybuffer', timeout: 25000 });
-                    const p   = tmp('gif'); fs.writeFileSync(p, img.data);
+                    const items = await giphySearch('gifs', kw);
+                    const mp4Url = items.map(x => x.images?.original?.mp4 || x.images?.fixed_height?.mp4).find(Boolean);
+                    if (!mp4Url) { await balas(`❌ GIF "${kw}" gak ketemu. Coba keyword lain.`); return; }
+                    const r = await axios.get(mp4Url, { responseType: 'arraybuffer', timeout: 30000 });
                     const s = await sock.sendMessage(jidChat,
-                        { video: fs.readFileSync(p), caption: `🎬 *${kw}*\n_via .pinvid_`, gifPlayback: true },
+                        { video: Buffer.from(r.data), caption: `🎬 *${kw}*\n_via .pinvid_`, gifPlayback: true },
                         { quoted: msg }
                     );
-                    logBot(s); clean(p);
-                } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
+                    logBot(s);
+                } catch (e) { await balas(`⚠️ Gagal: ${giphyErr(e)}`); }
                 return;
             }
 
@@ -5035,8 +5118,15 @@ async function startBot() {
             if (needsVid && !hasVideo) { await balas('⚠️ Kirim/reply video dulu, lalu ketik perintah.'); return; }
 
             if (lower === '.mp3') {
+                const vbuf = await getVideoBuffer();
+                if (vbuf) {
+                    const probe = tmp('mp4'); fs.writeFileSync(probe, vbuf);
+                    const adaSuara = await hasAudioStream(probe).catch(() => true);
+                    clean(probe);
+                    if (!adaSuara) { await balas('🔇 Video ini gak ada suaranya, jadi gak ada audio yang bisa diambil.'); return; }
+                }
                 await editVideo({
-                    buf: await getVideoBuffer(),
+                    buf: vbuf,
                     outExt: 'mp3',
                     busyMsg: '🎵 Konversi ke MP3...',
                     ffmpegCmd: (inp, out) => `ffmpeg -i "${inp}" -q:a 0 -map a "${out}" -y`,
@@ -5056,11 +5146,14 @@ async function startBot() {
             }
 
             if (lower === '.gif') {
+                // WhatsApp gak bisa muter file .gif — GIF di WA itu MP4 tanpa suara + flag
+                // gifPlayback (lihat README Baileys bagian "Gif Message"). Dulu bot ngirim
+                // file .gif asli sebagai video → gak bisa diputar di WA.
                 await editVideo({
                     buf: await getVideoBuffer(),
-                    outExt: 'gif',
+                    outExt: 'mp4',
                     busyMsg: '🎞️ Konversi ke GIF...',
-                    ffmpegCmd: (inp, out) => `ffmpeg -i "${inp}" -vf "fps=12,scale=480:-1:flags=lanczos" "${out}" -y`,
+                    ffmpegCmd: (inp, out) => `ffmpeg -i "${inp}" -vf "fps=12,scale=480:-2:flags=lanczos,format=yuv420p" -an -c:v libx264 -preset veryfast -movflags +faststart "${out}" -y`,
                     send: async (out) => {
                         const s = await sock.sendMessage(jidChat, { video: fs.readFileSync(out), caption: '✅ GIF', gifPlayback: true }, { quoted: msg });
                         logBot(s);
@@ -5298,57 +5391,21 @@ async function startBot() {
                 await balas('🔍 Upscaling foto ke HD...\n_Mohon tunggu, biasanya 10–30 detik_');
                 let outPath = null;
                 try {
-                    // Method 1: waifu2x-api via hf.space (gratis, tanpa key)
+                    // Upscale lokal pakai ffmpeg (lanczos 2x + sharpen). Dulu ada 2 API
+                    // upscale di hf.space sebelum ini — keduanya sudah hilang (HTTP 404).
+                    const inp = tmp('jpg'); outPath = tmp('jpg');
+                    fs.writeFileSync(inp, buf);
                     try {
-                        const form = new FormData();
-                        form.append('file', buf, { filename: 'image.jpg', contentType: 'image/jpeg' });
-                        const r = await axios.post(
-                            'https://unlimited-waifu2x.hf.space/api/predict',
-                            { data: ['data:image/jpeg;base64,' + buf.toString('base64'), 'photo', 2, 1, 'jpg'] },
-                            { headers: { 'Content-Type': 'application/json' }, timeout: 60000 }
-                        );
-                        const b64out = r.data?.data?.[0];
-                        if (b64out && b64out.startsWith('data:')) {
-                            const imgData = b64out.split(',')[1];
-                            outPath = tmp('jpg');
-                            fs.writeFileSync(outPath, Buffer.from(imgData, 'base64'));
-                        }
-                    } catch {}
+                        await cmd(`ffmpeg -i "${inp}" -vf "scale=iw*2:ih*2:flags=lanczos,unsharp=5:5:1.5:5:5:0.0" "${outPath}" -y`);
+                    } finally { clean(inp); }
 
-                    // Method 2: picwish upscale API (free tier)
-                    if (!outPath) {
-                        try {
-                            const b64 = buf.toString('base64');
-                            const r = await axios.post(
-                                'https://techies-picwish-enhance.hf.space/api/predict',
-                                { data: ['data:image/jpeg;base64,' + b64] },
-                                { headers: { 'Content-Type': 'application/json' }, timeout: 60000 }
-                            );
-                            const result = r.data?.data?.[0];
-                            if (result && result.startsWith('data:')) {
-                                outPath = tmp('jpg');
-                                fs.writeFileSync(outPath, Buffer.from(result.split(',')[1], 'base64'));
-                            }
-                        } catch {}
-                    }
-
-                    // Method 3: ffmpeg super-res / unsharp fallback — lokal, gratis, always works
-                    if (!outPath) {
-                        const inp = tmp('jpg'); outPath = tmp('jpg');
-                        fs.writeFileSync(inp, buf);
-                        await cmd(
-                            `ffmpeg -i "${inp}" -vf "scale=iw*2:ih*2:flags=lanczos,unsharp=5:5:1.5:5:5:0.0" "${outPath}" -y`
-                        );
-                        clean(inp);
-                    }
-
-                    if (!outPath || !fs.existsSync(outPath) || fs.statSync(outPath).size < 1000)
-                        throw new Error('Semua metode upscale gagal');
+                    if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000)
+                        throw new Error('Upscale gagal');
 
                     await kirimGambar(outPath, '✨ *HD Enhanced*\n_Foto di-upscale & di-sharpen_');
                 } catch (e) {
                     if (outPath) clean(outPath);
-                    await balas(`⚠️ Gagal HD: ${e.message}`);
+                    await balas(`⚠️ Gagal HD: ${ffErr(e)}`);
                 }
                 return;
             }
@@ -5379,7 +5436,7 @@ async function startBot() {
                         const r2 = await axios.post(
                             'https://api.groq.com/openai/v1/chat/completions',
                             {
-                                model: 'qwen/qwen3.6-27b',
+                                model: CFG.GROQ_VISION_MODEL,
                                 messages: [{
                                     role: 'user',
                                     content: [
@@ -5508,7 +5565,6 @@ async function startBot() {
             // .meme2 baris1     → teks atas
             //        baris2     → teks bawah
             if ((lower.startsWith('.meme') || lower.startsWith('.memetop')) && (isImage || isQImage)) {
-                const esc = (t) => shellSafeText(t).replace(/'/g,'').replace(/:/g,'').trim();
                 let topText = '', botText = '';
 
                 if (lower.startsWith('.memetop ')) {
@@ -5538,21 +5594,23 @@ async function startBot() {
                     return;
                 }
 
-                await editVideo({
-                    buf: await getImageBuffer(),
-                    inExt: 'jpg', outExt: 'jpg',
-                    missingMsg: '⚠️ Kirim/reply foto dulu baru ketik .meme [teks]',
-                    busyMsg: '😂 Bikin meme...',
-                    ffmpegCmd: (inp, out) => {
-                        const top = esc(topText);
-                        const bot = esc(botText);
-                        const tf = top ? `drawtext=text='${top}':fontsize=55:fontcolor=white:borderw=4:bordercolor=black:x=(w-tw)/2:y=20` : null;
-                        const bf = bot ? `drawtext=text='${bot}':fontsize=55:fontcolor=white:borderw=4:bordercolor=black:x=(w-tw)/2:y=h-th-20` : null;
-                        const vf = [tf, bf].filter(Boolean).join(',');
-                        return `ffmpeg -i "${inp}" -vf "${vf}" "${out}" -y`;
-                    },
-                    send: (out) => kirimGambar(out, '😂 *Meme siap!*'),
-                });
+                const topFile = topText ? drawTextFile(topText) : null;
+                const botFile = botText ? drawTextFile(botText) : null;
+                try {
+                    await editVideo({
+                        buf: await getImageBuffer(),
+                        inExt: 'jpg', outExt: 'jpg',
+                        missingMsg: '⚠️ Kirim/reply foto dulu baru ketik .meme [teks]',
+                        busyMsg: '😂 Bikin meme...',
+                        ffmpegCmd: (inp, out) => {
+                            const tf = topFile ? `drawtext=${dtText(topFile)}:fontsize=55:fontcolor=white:borderw=4:bordercolor=black:x=(w-tw)/2:y=20` : null;
+                            const bf = botFile ? `drawtext=${dtText(botFile)}:fontsize=55:fontcolor=white:borderw=4:bordercolor=black:x=(w-tw)/2:y=h-th-20` : null;
+                            const vf = [tf, bf].filter(Boolean).join(',');
+                            return `ffmpeg -i "${inp}" -vf "${vf}" "${out}" -y`;
+                        },
+                        send: (out) => kirimGambar(out, '😂 *Meme siap!*'),
+                    });
+                } finally { clean(topFile, botFile); }
                 return;
             }
 
@@ -5566,9 +5624,7 @@ async function startBot() {
                     await balas('Format: .brat [teks]\nCth: .brat lagi males ngoding');
                     return;
                 }
-                // Escape karakter yang bisa ngerusak filter drawtext (sama kayak .meme)
-                const esc = (t) => shellSafeText(t).replace(/'/g, '').replace(/:/g, '').trim();
-                const full = esc(raw).toLowerCase();
+                const full = raw.replace(/\s+/g, ' ').trim().toLowerCase();
                 if (!full) { await balas('Teksnya mana bang?\nCth: .brat lagi males ngoding'); return; }
 
                 const CANVAS = 512; // ukuran sticker WA standar
@@ -5601,12 +5657,13 @@ async function startBot() {
                 await balas('Bikin brat...');
                 const raw720 = tmp('jpg');
                 const out    = tmp('webp');
+                const lineFiles = lines.map(drawTextFile);
                 try {
                     const lineHeight = Math.round(fontsize * 1.15);
                     const totalH     = lines.length * lineHeight;
                     const startY     = Math.round((CANVAS - totalH) / 2);
-                    const drawFilters = lines
-                        .map((ln, i) => `drawtext=text='${ln}':fontsize=${fontsize}:fontcolor=black:x=(w-tw)/2:y=${startY + i * lineHeight}`)
+                    const drawFilters = lineFiles
+                        .map((f, i) => `drawtext=${dtText(f)}:fontsize=${fontsize}:fontcolor=black:x=(w-tw)/2:y=${startY + i * lineHeight}`)
                         .join(',');
 
                     await cmd(
@@ -5619,10 +5676,10 @@ async function startBot() {
                     );
                     await kirimSticker(out);
                 } catch (e) {
-                    await balas(`Gagal: ${e.message}`);
+                    await balas(`Gagal: ${ffErr(e)}`);
                     clean(out);
                 } finally {
-                    clean(raw720);
+                    clean(raw720, ...lineFiles);
                 }
                 return;
             }
@@ -5775,23 +5832,25 @@ async function startBot() {
                 const teksInput = lower.startsWith('.teks ') ? text.slice(6).trim() : text.slice(11).trim();
                 if (!teksInput) { await balas('Format: kirim/reply foto atau video + .teks [teks yang mau ditambahin]'); return; }
                 await balas('🖊️ Nambah teks...');
-                const safeTeks = shellSafeText(teksInput).replace(/'/g, '’').replace(/:/g, '\\:');
-                if (isImage || isQImage) {
-                    await editVideo({
-                        buf: await getImageBuffer(),
-                        inExt: 'jpg', outExt: 'jpg',
-                        ffmpegCmd: (inp, out) =>
-                            `ffmpeg -i "${inp}" -vf "drawtext=text='${safeTeks}':fontsize=48:fontcolor=white:borderw=3:bordercolor=black:x=(w-tw)/2:y=h-th-30" "${out}" -y`,
-                        send: (out) => kirimGambar(out, `✅ +teks: ${teksInput}`),
-                    });
-                } else {
-                    await editVideo({
-                        buf: await getVideoBuffer(),
-                        ffmpegCmd: (inp, out) =>
-                            `ffmpeg -i "${inp}" -vf "drawtext=text='${safeTeks}':fontsize=52:fontcolor=white:borderw=3:bordercolor=black:x=(w-tw)/2:y=h-th-40" -c:a copy "${out}" -y`,
-                        send: (out) => kirimVideo(out, `✅ +teks: ${teksInput}`),
-                    });
-                }
+                const teksFile = drawTextFile(teksInput);
+                try {
+                    if (isImage || isQImage) {
+                        await editVideo({
+                            buf: await getImageBuffer(),
+                            inExt: 'jpg', outExt: 'jpg',
+                            ffmpegCmd: (inp, out) =>
+                                `ffmpeg -i "${inp}" -vf "drawtext=${dtText(teksFile)}:fontsize=48:fontcolor=white:borderw=3:bordercolor=black:x=(w-tw)/2:y=h-th-30" "${out}" -y`,
+                            send: (out) => kirimGambar(out, `✅ +teks: ${teksInput}`),
+                        });
+                    } else {
+                        await editVideo({
+                            buf: await getVideoBuffer(),
+                            ffmpegCmd: (inp, out) =>
+                                `ffmpeg -i "${inp}" -vf "drawtext=${dtText(teksFile)}:fontsize=52:fontcolor=white:borderw=3:bordercolor=black:x=(w-tw)/2:y=h-th-40" -c:a copy "${out}" -y`,
+                            send: (out) => kirimVideo(out, `✅ +teks: ${teksInput}`),
+                        });
+                    }
+                } finally { clean(teksFile); }
                 return;
             }
 
@@ -5858,8 +5917,6 @@ async function startBot() {
                 const imgBuf = await getImageBuffer();
                 if (!imgBuf) { await balas('Reply foto dulu, lalu ketik: .smeme [teks atas]|[teks bawah]'); return; }
 
-                const esc = (t) => shellSafeText(t).replace(/'/g, '’');
-
                 // Regex emoji: base pictographic + optional skin-tone modifier + optional
                 // variation selector + optional rangkaian ZWJ (emoji gabungan, cth keluarga),
                 // ATAU 2 regional indicator (bendera negara).
@@ -5886,16 +5943,18 @@ async function startBot() {
                 const botSegs   = botText ? splitSegments(botText) : [];
                 const hasEmoji  = [...topSegs, ...botSegs].some(s => s.type === 'emoji');
 
+                const imgPath = tmp('jpg');
+                const outPath = tmp('jpg');
+                const textFiles = [];   // file teks drawtext, dibersihin di finally
+                const tf = (t) => { const f = drawTextFile(t); textFiles.push(f); return dtText(f); };
                 try {
-                    const imgPath = tmp('jpg');
                     fs.writeFileSync(imgPath, imgBuf);
-                    const outPath = tmp('jpg');
 
                     if (!hasEmoji) {
                         // Gak ada emoji → path lama, ffmpeg sendiri yang hitung center via text_w/w
                         const filter = [
-                            topText ? `drawtext=text='${esc(topText)}':fontsize=60:fontcolor=white:x=(w-text_w)/2:y=20:bordercolor=black:borderw=3` : '',
-                            botText ? `drawtext=text='${esc(botText)}':fontsize=60:fontcolor=white:x=(w-text_w)/2:y=h-80:bordercolor=black:borderw=3` : '',
+                            topText ? `drawtext=${tf(topText)}:fontsize=60:fontcolor=white:x=(w-text_w)/2:y=20:bordercolor=black:borderw=3` : '',
+                            botText ? `drawtext=${tf(botText)}:fontsize=60:fontcolor=white:x=(w-text_w)/2:y=h-80:bordercolor=black:borderw=3` : '',
                         ].filter(Boolean).join(',');
                         await cmd(`ffmpeg -y -i "${imgPath}" -vf "${filter}" "${outPath}"`);
                     } else {
@@ -5949,7 +6008,7 @@ async function startBot() {
                             const drawtexts = [];
                             const overlays  = [];
                             segs.forEach((s, i) => {
-                                if (s.type === 'text' && s.value) drawtexts.push({ text: esc(s.value), x: cursor, y: yPos });
+                                if (s.type === 'text' && s.value) drawtexts.push({ text: s.value, x: cursor, y: yPos });
                                 else if (s.type === 'emoji')      overlays.push({ emoji: s.value, x: cursor, y: yPos - Math.round(EMOJI_SIZE * 0.15) });
                                 cursor += widths[i] + GAP;
                             });
@@ -5965,7 +6024,7 @@ async function startBot() {
                         for (const ov of allOverlays) overlayFiles.push({ ...ov, path: await downloadEmoji(ov.emoji) });
 
                         const textFilter = allDrawtexts
-                            .map(d => `drawtext=text='${d.text}':fontsize=${FONTSIZE}:fontcolor=white:x=${d.x}:y=${d.y}:bordercolor=black:borderw=3`)
+                            .map(d => `drawtext=${tf(d.text)}:fontsize=${FONTSIZE}:fontcolor=white:x=${d.x}:y=${d.y}:bordercolor=black:borderw=3`)
                             .join(',');
 
                         // filter_complex: [0:v] → drawtext chain → overlay emoji satu-satu berurutan
@@ -5987,8 +6046,8 @@ async function startBot() {
                     if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) throw new Error('ffmpeg gagal');
                     const s = await sock.sendMessage(jidChat, { image: fs.readFileSync(outPath), caption: '🎭 Meme siap!' }, { quoted: msg });
                     logBot(s);
-                    clean(imgPath, outPath);
-                } catch (e) { await balas(`⚠️ Gagal buat meme: ${e.message}`); }
+                } catch (e) { await balas(`⚠️ Gagal buat meme: ${ffErr(e)}`); }
+                finally { clean(imgPath, outPath, ...textFiles); }
                 return;
             }
 
@@ -6003,40 +6062,38 @@ async function startBot() {
                     fs.writeFileSync(vidPath, vidBuf);
                     const outPath = tmp('mp4');
                     await balas('⏳ Mengkonversi video ke GIF animasi...');
-                    await cmd(`ffmpeg -y -i "${vidPath}" -vf "fps=10,scale=480:-1:flags=lanczos" -t 10 -an "${outPath}"`);
+                    // scale=480:-2 (bukan -1): libx264 wajib tinggi genap — video portrait
+                    // (1080x1920 → 480x853) dulu selalu gagal di sini.
+                    await cmd(`ffmpeg -y -i "${vidPath}" -vf "fps=10,scale=480:-2:flags=lanczos,format=yuv420p" -t 10 -an -c:v libx264 -preset veryfast -movflags +faststart "${outPath}"`);
                     if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) throw new Error('ffmpeg gagal');
                     const s = await sock.sendMessage(jidChat, { video: fs.readFileSync(outPath), gifPlayback: true, caption: '✅ GIF siap!' }, { quoted: msg });
                     logBot(s);
                     clean(vidPath, outPath);
-                } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
+                } catch (e) { await balas(`⚠️ Gagal: ${ffErr(e)}`); }
                 return;
             }
 
-            // .stickerly [keyword] — cari sticker via Giphy (GIF → sticker animasi)
+            // .stickerly [keyword] — cari sticker via Giphy (GIF → sticker animasi).
+            // Dulu pakai key publik Giphy "dc6zaTOxFJmzC" yang sekarang di-banned (HTTP 403).
             if (lower.startsWith('.stickerly ')) {
                 const q = text.slice(11).trim();
                 if (!q) { await balas('Format: .stickerly [keyword]'); return; }
+                if (!CFG.GIPHY_KEY) { await balas(GIPHY_KEY_MSG); return; }
+                await balas(`🔍 Mencari sticker "${q}"...`);
+                let gifPath = null, st = null;
                 try {
-                    await balas(`🔍 Mencari sticker "${q}"...`);
-                    // Giphy public beta key (free, no signup)
-                    const r = await axios.get(
-                        `https://api.giphy.com/v1/stickers/search?api_key=dc6zaTOxFJmzC&q=${encodeURIComponent(q)}&limit=5&rating=g`,
-                        { timeout: 15000 }
-                    );
-                    const items = r.data?.data || [];
-                    if (!items.length) { await balas(`❌ Sticker "${q}" tidak ditemukan di Giphy`); return; }
-                    const gifUrl = items[0]?.images?.fixed_height?.url || items[0]?.images?.original?.url;
-                    if (!gifUrl) { await balas('❌ URL sticker tidak tersedia'); return; }
+                    const items  = await giphySearch('stickers', q);
+                    const gifUrl = items.map(x => x.images?.fixed_height?.url || x.images?.original?.url).find(Boolean);
+                    if (!gifUrl) { await balas(`❌ Sticker "${q}" tidak ditemukan di Giphy`); return; }
                     const sr = await axios.get(gifUrl, { responseType: 'arraybuffer', timeout: 30000 });
-                    const gifPath = tmp('gif');
-                    const webpPath = tmp('webp');
+                    gifPath = tmp('gif');
                     fs.writeFileSync(gifPath, sr.data);
-                    // Konversi GIF → webp animasi
-                    await cmd(`ffmpeg -y -i "${gifPath}" -vf "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000" -loop 0 "${webpPath}"`);
-                    if (!fs.existsSync(webpPath) || fs.statSync(webpPath).size < 500) throw new Error('Konversi gagal');
-                    await sock.sendMessage(jidChat, { sticker: fs.readFileSync(webpPath) }, { quoted: msg });
-                    try { fs.unlinkSync(gifPath); fs.unlinkSync(webpPath); } catch {}
-                } catch (e) { await balas(`⚠️ Gagal cari sticker: ${e.message}`); }
+                    // Pakai pipeline yang sama dengan .vs: transparansi GIF dipertahankan
+                    // & ukuran dijamin di bawah batas sticker WA.
+                    st = await stickerFromVideoFile(gifPath);
+                    await kirimSticker(st.path);
+                } catch (e) { await balas(`⚠️ Gagal cari sticker: ${giphyErr(e)}`); }
+                finally { clean(gifPath, st?.path); }
                 return;
             }
 
@@ -6072,31 +6129,24 @@ async function startBot() {
                 return;
             }
 
-            // .tourl — upload gambar/file ke URL publik (catbox.moe)
+            // .tourl — upload gambar/video ke URL publik.
+            // Dulu cuma catbox.moe, yang sekarang nolak upload anonim ("Invalid uploader",
+            // HTTP 412). Sekarang lewat jalur upload yang sama dengan .ul (beberapa host
+            // dicoba berurutan sampai ada yang berhasil).
             if (lower === '.tourl' || capLow === '.tourl') {
                 const imgBuf = await getImageBuffer();
                 const vidBuf = !imgBuf ? await getVideoBuffer() : null;
                 const mediaBuf = imgBuf || vidBuf;
                 if (!mediaBuf) { await balas('Reply gambar atau video dulu, lalu ketik .tourl'); return; }
+                const ext = vidBuf ? 'mp4' : 'jpg';
+                const p = tmp(ext);
                 try {
                     await balas('⏳ Mengupload ke URL publik...');
-                    const ext = vidBuf ? 'mp4' : 'jpg';
-                    const p = tmp(ext);
                     fs.writeFileSync(p, mediaBuf);
-                    // Upload ke catbox.moe
-                    const FormData = require('form-data');
-                    const form = new FormData();
-                    form.append('reqtype', 'fileupload');
-                    form.append('fileToUpload', fs.createReadStream(p), { filename: `file.${ext}` });
-                    const r = await axios.post('https://catbox.moe/user/api.php', form, {
-                        headers: form.getHeaders(),
-                        timeout: 60000,
-                    });
-                    const fileUrl = r.data?.trim();
-                    if (!fileUrl || !fileUrl.startsWith('http')) throw new Error('Upload gagal');
-                    await balas(`✅ *File berhasil diupload!*\n\n🔗 URL: ${fileUrl}\n\n_Link permanen, tidak ada expire_`);
-                    try { fs.unlinkSync(p); } catch {}
+                    const result = await uploadFileToCloud(p, `file_${Date.now()}.${ext}`, vidBuf ? 'video/mp4' : 'image/jpeg');
+                    await balas(`✅ *File berhasil diupload!*\n\n🔗 URL: ${result.link}\n🌐 Host: ${result.host}`);
                 } catch (e) { await balas(`⚠️ Gagal upload: ${e.message}`); }
+                finally { clean(p); }
                 return;
             }
 
@@ -6195,11 +6245,10 @@ async function startBot() {
                             await sock.sendMessage(jidChat, { delete: msg.key });
                         } catch {}
                         try {
-                            await sock.groupParticipantsUpdate(jidChat, [rawSenderJid], 'remove');
-                            await balas(`🚫 @${senderNum} di-kick karena kirim link!
-_Anti-link aktif di grup ini_`);
+                            await groupAct(sock, jidChat, [rawSenderJid], 'remove');
+                            await sock.sendMessage(jidChat, { text: `🚫 @${jidUser(rawSenderJid)} di-kick karena kirim link!\n_Anti-link aktif di grup ini_`, mentions: [rawSenderJid] });
                         } catch {
-                            await balas(`⚠️ @${senderNum} dilarang kirim link di grup ini!`);
+                            await sock.sendMessage(jidChat, { text: `⚠️ @${jidUser(rawSenderJid)} dilarang kirim link di grup ini!`, mentions: [rawSenderJid] });
                         }
                         return;
                     }
@@ -6259,7 +6308,7 @@ _Anti-link aktif di grup ini_`);
                         if (warnNow >= gs2.maxWarn) {
                             global.warnData[warnKey] = 0;
                             try {
-                                await sock.groupParticipantsUpdate(jidChat, [rawSenderJid], 'remove');
+                                await groupAct(sock, jidChat, [rawSenderJid], 'remove');
                                 await sock.sendMessage(jidChat, { text: `🚫 *${spamName}* di-kick karena spam!`, mentions: [rawSenderJid] });
                             } catch {
                                 await sock.sendMessage(jidChat, { text: `⚠️ *${spamName}* gagal di-kick — pastikan bot adalah admin`, mentions: [rawSenderJid] });
@@ -6303,10 +6352,10 @@ _Anti-link aktif di grup ini_`);
             if (lower.startsWith('.warnlist') && isGroup) {
                 const gs     = getGS(jidChat);
                 const prefix = jidChat + '_';
-                let nameMap  = {};
+                let nameMap  = {}, jidMap = {};
                 try {
                     const meta = await sock.groupMetadata(jidChat);
-                    for (const p of meta.participants) nameMap[normNum(p.id)] = p.notify || p.name || null;
+                    for (const p of meta.participants) { nameMap[normNum(p.id)] = p.notify || p.name || null; jidMap[normNum(p.id)] = p.id; }
                 } catch {}
 
                 const filterMentions = mc.extendedTextMessage?.contextInfo?.mentionedJid || [];
@@ -6318,14 +6367,14 @@ _Anti-link aktif di grup ini_`);
                         if (filterNums.length) return filterNums.includes(k.replace(prefix, ''));
                         return true;
                     })
-                    .map(([k, v]) => ({ num: k.replace(prefix, ''), name: nameMap[k.replace(prefix, '')] || null, v }));
+                    .map(([k, v]) => { const num = k.replace(prefix, ''); return { num, jid: jidMap[num] || null, name: nameMap[num] || null, v }; });
 
                 if (!allWarns.length) {
                     await balas(filterNums.length ? '✅ Member itu tidak punya warn' : '✅ Tidak ada member yang kena warn');
                     return;
                 }
-                const lines2   = allWarns.map(w => `⚠️ ${w.name ? '*' + w.name + '*' : '+' + w.num} — ${w.v}/${gs.maxWarn} warn`).join('\n');
-                const mentions = allWarns.map(w => w.num + '@s.whatsapp.net');
+                const lines2   = allWarns.map(w => `⚠️ ${w.name ? '*' + w.name + '*' : (w.jid ? fmtJidNum(w.jid) : w.num)} — ${w.v}/${gs.maxWarn} warn`).join('\n');
+                const mentions = allWarns.map(w => w.jid).filter(Boolean);
                 await sock.sendMessage(jidChat,
                     { text: `📋 *Daftar Warn* (${allWarns.length} member)\n\n${lines2}`, mentions },
                     { quoted: msg }
@@ -6335,8 +6384,7 @@ _Anti-link aktif di grup ini_`);
 
             // .resetwarn @user — reset warn (SEBELUM .warn)
             if (lower.startsWith('.resetwarn') && isGroup && (isOwner || isAdmin)) {
-                const mentioned = mc.extendedTextMessage?.contextInfo?.mentionedJid ||
-                    (mc.extendedTextMessage?.contextInfo?.participant ? [mc.extendedTextMessage.contextInfo.participant] : []);
+                const mentioned = targetsFromMsg();
                 if (!mentioned.length) { await balas('Format: .resetwarn @user\nAtau reply pesan member'); return; }
                 let nameMap = {};
                 try {
@@ -6345,7 +6393,7 @@ _Anti-link aktif di grup ini_`);
                 } catch {}
                 for (const jid of mentioned) {
                     const num  = normNum(jid);
-                    const name = nameMap[num] || '+' + num;
+                    const name = nameMap[num] || fmtJidNum(jid);
                     global.warnData[`${jidChat}_${num}`] = 0;
                     await sock.sendMessage(jidChat,
                         { text: `✅ Warn *${name}* direset ke 0`, mentions: [jid] },
@@ -6356,9 +6404,8 @@ _Anti-link aktif di grup ini_`);
             }
 
             // .warn @user — kasih warn (SETELAH .warnlist dan .resetwarn)
-            if (lower.startsWith('.warn ') && isGroup && (isOwner || isAdmin)) {
-                const mentioned = mc.extendedTextMessage?.contextInfo?.mentionedJid ||
-                    (mc.extendedTextMessage?.contextInfo?.participant ? [mc.extendedTextMessage.contextInfo.participant] : []);
+            if ((lower === '.warn' || lower.startsWith('.warn ')) && isGroup && (isOwner || isAdmin)) {
+                const mentioned = targetsFromMsg();
                 if (!mentioned.length) { await balas('Format: .warn @user\nAtau reply pesan member, lalu ketik .warn'); return; }
                 let nameMap = {};
                 try {
@@ -6368,7 +6415,7 @@ _Anti-link aktif di grup ini_`);
                 const gs = getGS(jidChat);
                 for (const jid of mentioned) {
                     const num  = normNum(jid);
-                    const name = nameMap[num] || '+' + num;
+                    const name = nameMap[num] || fmtJidNum(jid);
                     const wKey = `${jidChat}_${num}`;
                     if (!global.warnData[wKey]) global.warnData[wKey] = 0;
                     global.warnData[wKey]++;
@@ -6377,7 +6424,7 @@ _Anti-link aktif di grup ini_`);
                     if (w >= gs.maxWarn) {
                         global.warnData[wKey] = 0;
                         try {
-                            await sock.groupParticipantsUpdate(jidChat, [jid], 'remove');
+                            await groupAct(sock, jidChat, [jid], 'remove');
                             await sock.sendMessage(jidChat,
                                 { text: `🚫 *${name}* di-kick! Sudah ${gs.maxWarn}/${gs.maxWarn} warn.`, mentions: [jid] },
                                 { quoted: msg }
@@ -6489,12 +6536,12 @@ _Anti-link aktif di grup ini_`);
                 const quotedParticipant = mc.extendedTextMessage?.contextInfo?.participant;
                 const targets = mentioned.length ? mentioned : (quotedParticipant ? [quotedParticipant] : []);
                 if (!targets.length) { await balas('Format: .kick @user\nReply pesan orang atau mention'); return; }
-                let kicked = 0, failed = 0;
+                let kicked = 0; const errs = [];
                 for (const t of targets) {
-                    try { await sock.groupParticipantsUpdate(jidChat, [t], 'remove'); kicked++; }
-                    catch { failed++; }
+                    try { await groupAct(sock, jidChat, [t], 'remove'); kicked++; }
+                    catch (e) { errs.push(e.message); }
                 }
-                await balas(`✅ Kick selesai: ${kicked} berhasil${failed ? ', ' + failed + ' gagal' : ''}`);
+                await balas(`${kicked ? '✅' : '⚠️'} Kick selesai: ${kicked} berhasil${errs.length ? `, ${errs.length} gagal\n_${errs[0]}_` : ''}`);
                 return;
             }
 
@@ -6504,7 +6551,7 @@ _Anti-link aktif di grup ini_`);
                 if (!numRaw) { await balas('Format: .add [nomor]\nCth: .add 08123456789'); return; }
                 const jid = (numRaw.startsWith('0') ? '62' + numRaw.slice(1) : numRaw) + '@s.whatsapp.net';
                 try {
-                    await sock.groupParticipantsUpdate(jidChat, [jid], 'add');
+                    await groupAct(sock, jidChat, [jid], 'add');
                     await balas(`✅ Berhasil add ${numRaw}`);
                 } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
                 return;
@@ -6515,7 +6562,7 @@ _Anti-link aktif di grup ini_`);
                 const mentioned = mc.extendedTextMessage?.contextInfo?.mentionedJid || [];
                 if (!mentioned.length) { await balas('Format: .promote @user'); return; }
                 try {
-                    await sock.groupParticipantsUpdate(jidChat, mentioned, 'promote');
+                    await groupAct(sock, jidChat, mentioned, 'promote');
                     await balas(`⬆️ ${mentioned.length} member dijadikan admin`);
                 } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
                 return;
@@ -6526,7 +6573,7 @@ _Anti-link aktif di grup ini_`);
                 const mentioned = mc.extendedTextMessage?.contextInfo?.mentionedJid || [];
                 if (!mentioned.length) { await balas('Format: .demote @user'); return; }
                 try {
-                    await sock.groupParticipantsUpdate(jidChat, mentioned, 'demote');
+                    await groupAct(sock, jidChat, mentioned, 'demote');
                     await balas(`⬇️ ${mentioned.length} admin dicopot`);
                 } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
                 return;
@@ -6556,7 +6603,7 @@ _Anti-link aktif di grup ini_`);
                 try {
                     const meta    = await sock.groupMetadata(jidChat);
                     const members = meta.participants.map(p => p.id);
-                    const tags    = members.map(j => `@${normNum(j)}`).join(' ');
+                    const tags    = members.map(j => `@${jidUser(j)}`).join(' ');
                     await sock.sendMessage(jidChat, { text: `📢 *Tag All*\n\n${tags}`, mentions: members }, { quoted: msg });
                 } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
                 return;
@@ -6570,7 +6617,7 @@ _Anti-link aktif di grup ini_`);
                     let out = `👥 *Member Grup (${members.length})*\n\n`;
                     members.forEach((p, i) => {
                         const badge = p.admin === 'superadmin' ? '👑' : p.admin === 'admin' ? '⭐' : '👤';
-                        out += `${badge} ${i+1}. +${normNum(p.id)}\n`;
+                        out += `${badge} ${i+1}. ${fmtJidNum(p.id)}\n`;
                     });
                     await balas(out.slice(0, 4000));
                 } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
@@ -6596,6 +6643,25 @@ _Anti-link aktif di grup ini_`);
                     await balas(`✅ Nama grup diubah ke "${name}"`);
                 } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
                 return;
+            }
+
+            // ── Fallback: command dikenal tapi gak ada handler yang jalan ──
+            // (mis. ".yt" tanpa link, ".blur" tanpa foto, ".kick" oleh member biasa)
+            {
+                const word  = lower.split(/\s+/)[0];
+                const usage = word.startsWith('.') ? MENU_USAGE.get(word) : null;
+                if (usage) {
+                    let note = '';
+                    if (/\(owner\)/.test(usage.desc) && !isOwner)       note = '🔒 Khusus owner bot.';
+                    else if (usage.sec === 'grup' && !isGroup)           note = '👥 Cuma bisa dipakai di grup.';
+                    else if (usage.sec === 'grup' && !(isOwner || isAdmin)
+                             && !['.listmember', '.groupinfo', '.warnlist', '.groupset'].includes(word)) note = '🔒 Khusus admin grup.';
+                    else if (/\(admin\)/.test(usage.desc) && !(isOwner || isAdmin)) note = '🔒 Khusus admin grup.';
+                    else if (['sticker', 'img', 'vid'].includes(usage.sec) && !['.brat', '.stickerly', '.getpp', '.qr', '.ss'].includes(word))
+                        note = '📎 Kirim media dengan caption command ini, atau reply medianya lalu ketik command-nya.';
+                    await balas(`ℹ️ *${usage.usage}*\n${usage.desc}${note ? '\n\n' + note : ''}`);
+                    return;
+                }
             }
 
 
