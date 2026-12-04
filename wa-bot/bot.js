@@ -4450,6 +4450,10 @@ async function startBot() {
             // !whoami — debug owner detection
             // .inspect — (owner) reply pesan apa aja → bot kirim struktur pesannya.
             // Dipakai buat ngecek format pesan baru WA (mis. sticker bersuara).
+            if (lower === '.inspect' && !isOwner) {
+                await balas(`🔒 .inspect khusus owner.\nNomor kamu kebaca: ${fmtJidNum(rawSenderJid)}\n_Kalau ini nomor owner, isi OWNER_NUMBER (tanpa 62) atau OWNER_LID di .env lalu restart bot. Cek pakai .whoami_`);
+                return;
+            }
             if (lower === '.inspect' && isOwner) {
                 const ci = mc.extendedTextMessage?.contextInfo;
                 if (!ci?.stanzaId) { await balas('Reply pesan yang mau dicek, lalu ketik .inspect'); return; }
