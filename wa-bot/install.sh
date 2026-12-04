@@ -8,6 +8,15 @@ BOT_DIR="$(pwd)"
 
 if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
 
+# Script ini khusus VPS Ubuntu/Debian. Termux (Android) pakai pkg, bukan apt + sudo.
+if [ -n "${TERMUX_VERSION:-}" ] || [[ "${PREFIX:-}" == *com.termux* ]]; then
+    echo "Ini Termux — install.sh cuma buat VPS Ubuntu/Debian. Di Termux jalanin:"
+    echo "  pkg update && pkg upgrade -y"
+    echo "  pkg install -y nodejs-lts ffmpeg imagemagick python termux-api"
+    echo "  pip install -U yt-dlp && npm install && node bot.js"
+    exit 1
+fi
+
 echo "==> [1/6] Paket sistem (ffmpeg, imagemagick, git, curl)"
 $SUDO apt-get update -y
 $SUDO apt-get install -y ffmpeg imagemagick git curl ca-certificates
