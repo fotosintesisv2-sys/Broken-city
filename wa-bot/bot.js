@@ -93,6 +93,10 @@ const CFG = {
 
 const dbg = (...a) => { if (CFG.DEBUG) console.log(...a); };
 
+{
+    const kosong = ['GROQ_KEY', 'RAPIDAPI_KEY', 'SERPAPI_KEY', 'REMOVEBG_KEY', 'GIPHY_KEY'].filter(k => !CFG[k]);
+    if (kosong.length) console.log(`⚠️ [ENV] Key belum diisi di .env: ${kosong.join(', ')} — fitur yang butuh key ini bakal gagal.`);
+}
 if (!fs.existsSync(CFG.DL_DIR)) fs.mkdirSync(CFG.DL_DIR, { recursive: true });
 
 // ============================================================
@@ -300,6 +304,15 @@ async function downloadBuffer(msg, mediaMsg, mediaType) {
 // ============================================================
 //  GROQ — !ai
 // ============================================================
+
+// 401 dari Groq = GROQ_KEY kosong / salah di .env — kasih tau itu, bukan cuma "status code 401".
+function groqErr(e) {
+    const st = e.response?.status;
+    if (st === 401) return CFG.GROQ_KEY ? 'GROQ_KEY ditolak Groq (salah / sudah dihapus). Cek lagi key di .env lalu restart bot.'
+                                        : 'GROQ_KEY belum diisi di .env (atau ketulis setelah tanda #). Isi lalu restart bot.';
+    if (st === 429) return 'Limit Groq habis, coba lagi sebentar lagi.';
+    return e.message;
+}
 
 async function groqChat(messages) {
     const r = await axios.post(
@@ -1673,7 +1686,10 @@ async function stickerFromVideoFile(inp) {
         const out = tmp('webp');
         try {
             await cmd(
-                `ffmpeg -i "${inp}" -t ${a.t} -an -vsync 0 -vcodec libwebp ` +
+                // Tanpa -vsync: opsi lama itu udah deprecated & ditolak ffmpeg baru di Termux
+                // ("Error splitting the argument list: Option not found"). Frame rate
+                // sudah diatur filter fps di bawah, jadi -vsync gak dibutuhkan.
+                `ffmpeg -i "${inp}" -t ${a.t} -an -vcodec libwebp ` +
                 `-filter:v "fps=${a.fps},scale=${a.size}:${a.size}:force_original_aspect_ratio=decrease,` +
                 `format=rgba,pad=${a.size}:${a.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1" ` +
                 `-loop 0 -preset default -compression_level 6 -q:v 60 "${out}" -y`
@@ -1683,7 +1699,7 @@ async function stickerFromVideoFile(inp) {
             }
             clean(out);
             lastErr = new Error('Hasil masih kegedean, coba kualitas lebih rendah');
-        } catch (e) { clean(out); lastErr = e; }
+        } catch (e) { clean(out); lastErr = new Error(ffErr(e)); }
     }
     throw new Error(lastErr?.message || 'Gagal bikin sticker animasi (video kemungkinan terlalu kompleks/panjang)');
 }
@@ -5759,7 +5775,7 @@ async function startBot() {
                     const reply = await groqChat([sys, ...hist]);
                     hist.push({ role: 'assistant', content: reply });
                     await balas(reply);
-                } catch (e) { await balas(`⚠️ AI error: ${e.message}`); }
+                } catch (e) { await balas(`⚠️ AI error: ${groqErr(e)}`); }
                 return;
             }
 
@@ -5823,7 +5839,7 @@ async function startBot() {
                 try {
                     const d = await magiDeliberate(question, imgB64);
                     await balas(magiOutput(question, d));
-                } catch (e) { await balas(`⚠️ MAGI error: ${e.message}`); }
+                } catch (e) { await balas(`⚠️ MAGI error: ${groqErr(e)}`); }
                 return;
             }
 
