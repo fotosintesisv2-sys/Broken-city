@@ -3912,7 +3912,7 @@ async function startBot() {
             const senderNum = normNum(rawSenderJid);
             const ownerNum  = normNum(CFG.OWNER_NUMBER);
             const ownerLidNum = CFG.OWNER_LID ? normNum(CFG.OWNER_LID) : '';
-            const isOwner   = senderNum === ownerNum || (ownerLidNum && senderNum === ownerLidNum);
+            const isOwner   = !!ownerNum && senderNum === ownerNum || !!ownerLidNum && senderNum === ownerLidNum;
             const isAdmin   = isGroup ? await isSenderAdmin(sock, jidChat, rawSenderJid) : false;
 
             if (!chatHistory[jidChat]) chatHistory[jidChat] = [];
