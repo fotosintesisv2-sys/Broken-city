@@ -3619,6 +3619,36 @@ function dumpMsgJson(obj) {
     }, 1);
 }
 
+// Bedah isi file media (buat .inspect): daftar chunk RIFF (webp) + cari tanda
+// data audio yang nyelip di dalamnya.
+function analyzeMediaBuffer(buf) {
+    const lines = [`Ukuran: ${buf.length} byte`, `Magic: ${buf.subarray(0, 4).toString('latin1').replace(/[^\x20-\x7e]/g, '.')} ${buf.subarray(8, 12).toString('latin1').replace(/[^\x20-\x7e]/g, '.')}`];
+    if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') {
+        const counts = new Map(); const order = [];
+        const riffEnd = Math.min(buf.readUInt32LE(4) + 8, buf.length);
+        let off = 12;
+        while (off + 8 <= riffEnd) {
+            const id = buf.toString('latin1', off, off + 4);
+            const size = buf.readUInt32LE(off + 4);
+            if (!counts.has(id)) { counts.set(id, { n: 0, bytes: 0, first: off }); order.push(id); }
+            const c = counts.get(id); c.n++; c.bytes += size;
+            off += 8 + size + (size & 1);
+        }
+        lines.push('Chunk RIFF:');
+        for (const id of order) { const c = counts.get(id); lines.push(`  ${JSON.stringify(id)} x${c.n}, ${c.bytes} byte, mulai @${c.first}`); }
+        lines.push(`Akhir chunk @${off} dari ${buf.length}${off < buf.length ? ` → ada ${buf.length - off} byte DI LUAR RIFF` : ''}`);
+        const riffSize = buf.readUInt32LE(4) + 8;
+        if (riffSize !== buf.length) lines.push(`Ukuran RIFF di header: ${riffSize} (beda dengan file: ${buf.length})`);
+    }
+    const sigs = { OggS: 'Ogg', OpusHead: 'Opus', ID3: 'MP3 ID3', ftyp: 'MP4/M4A', fLaC: 'FLAC', WAVE: 'WAV', AAC: 'AAC?' };
+    for (const [sig, name] of Object.entries(sigs)) {
+        const at = []; let i = -1;
+        while ((i = buf.indexOf(sig, i + 1, 'latin1')) !== -1 && at.length < 5) at.push(i);
+        if (at.length) lines.push(`Tanda ${name} ("${sig}") di offset: ${at.join(', ')}`);
+    }
+    return lines.join('\n');
+}
+
 const vvCache = new Map();
 const VV_CACHE_MAX    = 50;
 const VV_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -4461,6 +4491,20 @@ async function startBot() {
                 const src  = full ? full.message : ci.quotedMessage;
                 const json = dumpMsgJson(src || {});
                 console.log(`[INSPECT] ${ci.stanzaId} (${full ? 'pesan asli' : 'salinan quote'}):\n${json}`);
+                // Kalau pesannya media, download & bedah isinya juga.
+                const mediaType = ['stickerMessage', 'imageMessage', 'videoMessage', 'audioMessage', 'documentMessage'].find(k => src?.[k]?.mediaKey);
+                if (mediaType) {
+                    try {
+                        const buf = await downloadBuffer({ message: src, key: full ? full.key : msg.key }, src[mediaType], mediaType.replace('Message', ''));
+                        const rep = analyzeMediaBuffer(buf);
+                        const saved = path.join(CFG.DL_DIR, `inspect_${ci.stanzaId}.bin`);
+                        fs.writeFileSync(saved, buf);
+                        console.log(`[INSPECT] media ${mediaType}:\n${rep}\n(disimpan: ${saved})`);
+                        await balas(`🧪 *Isi file ${mediaType}*\n\n\`\`\`${rep.slice(0, 3000)}\`\`\``);
+                        const ext = mediaType === 'stickerMessage' ? 'webp' : 'bin';
+                        await sock.sendMessage(jidChat, { document: buf, fileName: `inspect_${ci.stanzaId}.${ext}`, mimetype: 'application/octet-stream' }, { quoted: msg });
+                    } catch (e) { await balas(`⚠️ Gagal download media buat dibedah: ${e.message}`); }
+                }
                 await balas(`🔬 *Struktur pesan* (${full ? 'pesan asli' : 'salinan dari reply — bisa kurang lengkap'})\n\n\`\`\`${json.slice(0, 3500)}\`\`\`${json.length > 3500 ? '\n_(kepotong, lengkapnya di pm2 logs)_' : ''}`);
                 return;
             }
