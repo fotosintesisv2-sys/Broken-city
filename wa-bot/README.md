@@ -1,7 +1,7 @@
 # Bot WA v4 — Lite
 
-Versi ringan dari bot WA Mas Adam: fokus ke **download**, **sticker** (termasuk
-**sticker bersuara**), edit gambar/video, `.ai`/`.magi`, dan tools grup.
+Versi ringan dari bot WA Mas Adam: fokus ke **download**, **sticker**, edit
+gambar/video, `.ai`/`.magi`, dan tools grup.
 Fitur hiburan (game, ramalan, joke), dev tools, dan utilitas kecil sudah dihapus.
 
 ## Cara pasang
@@ -47,20 +47,6 @@ lagi (dulu di-`require` tapi gak pernah dipakai — cuma makan RAM). Butuh juga
 
 > Semua API key sekarang dibaca dari `.env`, **bukan** ditulis di `bot.js`,
 > jadi `bot.js` aman di-push ke GitHub. `.env` sudah masuk `.gitignore`.
-
-## Sticker bersuara (`.sv`)
-
-Kirim video dengan caption **`.sv`** (atau reply video lalu ketik `.sv`).
-Bot kirim:
-
-1. sticker animasi dari 8 detik pertama video, lalu
-2. voice note berisi suara video itu, dipotong sama panjang dengan stickernya,
-   dan nge-reply ke sticker tadi.
-
-Kenapa 2 pesan: fitur "sticker bersuara" bawaan WhatsApp (rilis Nov 2026) **belum
-ada di protokol Baileys** — `StickerMessage` di Baileys 7.0.1 gak punya field
-audio — jadi bot belum bisa ngirim format itu dalam 1 pesan. Kalau nanti
-Baileys nambahin dukungannya, `.sv` tinggal diganti.
 
 ## Hosting gratis 24 jam
 

@@ -1,6 +1,6 @@
 // ============================================================
 //  BOT WA v4 — LITE BUILD
-//  Fokus: Download · Sticker (+ sticker bersuara) · Edit gambar/video
+//  Fokus: Download · Sticker · Edit gambar/video
 //  Tambahan: AI (.ai/.magi) · Tools grup · Upload center
 // ============================================================
 
@@ -17,6 +17,7 @@ const {
     Browsers,                       // Browsers.android: companion Android biar view-once (.vv) tetap kekirim
     generateWAMessageFromContent,   // dipakai menu carousel
     prepareWAMessageMedia,          // upload gambar kartu carousel
+    isJidBroadcast,                 // shouldIgnoreJid: skip status@broadcast & broadcast list
 } = require('baileys');
 const { sendButtons } = require('malvin-btns'); // tombol interaktif — core 'baileys' gak support ini native
 const { Boom }  = require('@hapi/boom');
@@ -1668,8 +1669,7 @@ function parseFPS(s) {
 const STICKER_MAX_BYTES = 950 * 1024; // WhatsApp nolak/nge-lag sticker animasi yang kegedean
 
 // Inti konversi: file video di disk -> webp animasi. Return { path, seconds }
-// dengan seconds = durasi animasi yang beneran kepakai (dipakai .sv buat motong
-// audio biar panjangnya sama persis sama stickernya).
+// dengan seconds = durasi animasi yang beneran kepakai.
 async function stickerFromVideoFile(inp) {
     const attempts = [
         { t: 8, fps: 15, size: 512 },
@@ -1714,34 +1714,12 @@ async function videoToAnimatedSticker(buf) {
     }
 }
 
-// Cek apakah file punya stream audio (ffprobe). Dipakai .sv.
+// Cek apakah file punya stream audio (ffprobe). Dipakai .mp3.
 async function hasAudioStream(file) {
     try {
         const o = await cmd(`ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "${file}"`);
         return o.trim().length > 0;
     } catch { return false; }
-}
-
-// Ambil audio dari video, dipotong sepanjang `seconds`, jadi voice note.
-// WA voice note (ptt) wajib OGG/Opus. Kalau ffmpeg di device gak punya
-// libopus, turun ke AAC (.m4a) yang dikirim sebagai audio biasa.
-// Return { path, ptt, mimetype }.
-async function extractStickerAudio(inp, seconds) {
-    const t = Math.max(0.5, Number(seconds) || 8).toFixed(2);
-    const ogg = tmp('ogg');
-    try {
-        await cmd(`ffmpeg -y -i "${inp}" -t ${t} -vn -map 0:a:0 -ac 1 -ar 48000 -c:a libopus -b:a 64k -vbr on "${ogg}"`);
-        if (fs.existsSync(ogg) && fs.statSync(ogg).size > 200) {
-            return { path: ogg, ptt: true, mimetype: 'audio/ogg; codecs=opus' };
-        }
-    } catch (e) {
-        console.warn('[sv] libopus gagal, fallback ke AAC:', (e.message || '').split('\n').filter(Boolean).slice(-1)[0]);
-    }
-    clean(ogg);
-    const m4a = tmp('m4a');
-    await cmd(`ffmpeg -y -i "${inp}" -t ${t} -vn -map 0:a:0 -ac 1 -c:a aac -b:a 96k -movflags +faststart "${m4a}"`);
-    if (!fs.existsSync(m4a) || fs.statSync(m4a).size < 200) { clean(m4a); throw new Error('Gagal ambil audio dari video'); }
-    return { path: m4a, ptt: false, mimetype: 'audio/mp4' };
 }
 
 // ImageMagick di beberapa sistem cuma punya binary "convert" (IM6), bukan
@@ -3206,7 +3184,7 @@ const MENU_CARDS = [
     {
         file: '1.jpg', color: '0xC62828',
         title: '📥 MEDIA',
-        body: 'Download YouTube/TikTok/IG/FB/Spotify, bikin sticker (termasuk sticker bersuara), dan edit video.',
+        body: 'Download YouTube/TikTok/IG/FB/Spotify, bikin sticker, dan edit video.',
         footer: 'geser ke kanan buat kartu lain →',
         buttons: [
             { text: '📥 DOWNLOAD', id: 'menu_dl' },
@@ -3431,7 +3409,6 @@ const CD = {
     hd:          15,
     rb:          15,
     toanime:     20,
-    sv:          15,  // sticker bersuara — encode webp + opus
 };
 
 // ============================================================
@@ -3461,7 +3438,6 @@ const MENU_SECTIONS = [
     { key: 'sticker', alias: ['stiker', 's'], icon: '🎨', title: 'STICKER', items: [
         ['.s',               'Gambar → sticker'],
         ['.vs',              'Video/GIF → sticker animasi'],
-        ['.sv',              '🆕 Video → sticker *bersuara*'],
         ['.toimg',           'Sticker → gambar'],
         ['.tovid',           'Sticker animasi → video'],
         ['.brat <teks>',     'Sticker teks ala "brat"'],
@@ -3602,7 +3578,25 @@ let cacheClearedBoot = false; // guard biar clearCache(startup) cuma sekali pas 
 // Salinan pesan mentah terakhir (buat .inspect — owner bisa lihat struktur pesan
 // format baru WA, mis. sticker bersuara, langsung dari pesan aslinya).
 const rawMsgCache = new Map();
-const RAW_MSG_MAX = 300;
+const RAW_MSG_MAX = 500; // juga sumber getMessage() buat retry — pesan bot sendiri ikut masuk
+
+// Store counter retry decrypt (interface CacheStore Baileys: get/set/del/flushAll).
+// Dibikin sekali di level modul, BUKAN di dalam startBot(), supaya hitungannya
+// gak ke-reset tiap reconnect. Entri kedaluwarsa setelah 1 jam (sama dengan
+// default Baileys).
+const MSG_RETRY_TTL_MS = 60 * 60 * 1000;
+// Pesan real-time yang telatnya lebih dari ini gak dibales (command basi).
+const STALE_MSG_MS = 10 * 60 * 1000;
+const msgRetryCounterCache = (() => {
+    const m = new Map();
+    const live = (k) => { const e = m.get(k); if (!e) return undefined; if (e.exp < Date.now()) { m.delete(k); return undefined; } return e; };
+    return {
+        get:      (k) => live(k)?.v,
+        set:      (k, v) => { m.set(k, { v, exp: Date.now() + MSG_RETRY_TTL_MS }); if (m.size > 2000) m.delete(m.keys().next().value); },
+        del:      (k) => { m.delete(k); },
+        flushAll: () => { m.clear(); },
+    };
+})();
 // Pesan "anak" yang nempel ke pesan lain (messageContextInfo.messageAssociation),
 // di-index per id pesan induk — WA pakai ini buat album, motion photo, dll., dan
 // kemungkinan juga buat suara sticker bersuara.
@@ -3730,7 +3724,17 @@ async function startBot() {
         logger:             baileysLogger, // silent -> Baileys gak spam console tiap event
         version:            waVersion, // undefined jika fetch gagal -> Baileys fallback ke default-nya sendiri
         printQRInTerminal:  false,
-        getMessage:         async () => ({ conversation: '' }),
+        // Dipanggil Baileys pas penerima minta kirim ulang (retry receipt) — mis.
+        // pesan bot muncul "Menunggu pesan ini" di HP orang. Ambil isi aslinya dari
+        // cache; undefined = Baileys skip retry. Dulu selalu balikin pesan kosong,
+        // jadi yang terkirim ulang malah pesan kosong. (Pola dari example.ts Baileys.)
+        getMessage:         async (key) => rawMsgCache.get(key?.id)?.message || undefined,
+        // Counter retry di luar socket biar gak ke-reset tiap reconnect → gak
+        // loop decrypt/retry terus (README Baileys: "Improve Retry System").
+        msgRetryCounterCache,
+        // Status/broadcast gak pernah dipakai bot — skip di level Baileys biar
+        // gak di-decrypt sama sekali (hemat CPU/RAM di HP).
+        shouldIgnoreJid:    (jid) => isJidBroadcast(jid),
         // Timeout lebih pendek = cepat fail & retry daripada nunggu lama
         connectTimeoutMs:        20000,   // 20 detik koneksi
         defaultQueryTimeoutMs:   20000,   // 20 detik query
@@ -3854,9 +3858,9 @@ async function startBot() {
     //  MESSAGE HANDLER
     // ============================================================
 
-    sock.ev.on('messages.upsert', async ({ messages }) => {
+    // Satu pesan masuk. Dipanggil per pesan dari listener messages.upsert di bawah.
+    const handleIncoming = async (msg) => {
         try {
-            const msg    = messages[0];
             // Diagnostik delay: bandingin waktu pesan "dikirim" (messageTimestamp dari WA,
             // dalam detik) vs waktu event ini kepanggil di sini (Date.now(), ms).
             // Gap gede di sini = pesan telat sampai ke Baileys (WA server/network),
@@ -3873,7 +3877,12 @@ async function startBot() {
                 console.log(`🐌 [LAG] Pesan telat ${(deliveryDelayMs/1000).toFixed(1)}s sampai ke Baileys — kemungkinan WA server/jaringan, bukan kode bot.`);
             }
             if (!msg?.message) return;
-            rawMsgPut(msg);
+            // Pesan "notify" yang udah basi (mis. ketahan lama di server) — jangan
+            // bales command lama yang orangnya udah lupa.
+            if (deliveryDelayMs !== null && deliveryDelayMs > STALE_MSG_MS) {
+                console.log(`⏭️  Skip pesan lama (${Math.round(deliveryDelayMs/60000)} menit) dari ${msg.key?.remoteJid}`);
+                return;
+            }
 
             const mc = msg.message;
 
@@ -5403,63 +5412,6 @@ async function startBot() {
                 return;
             }
 
-            // .sv — STICKER BERSUARA
-            // Kirim/reply video (atau kirim video dengan caption .sv) → bot kirim
-            // sticker animasi + voice note dari suara video itu (dipotong sama
-            // panjang dengan stickernya), voice note-nya nge-reply ke sticker.
-            //
-            // KENAPA BUKAN 1 PESAN: fitur "sticker bersuara" bawaan WhatsApp
-            // (rilis Nov 2026) belum ada di protokol Baileys — StickerMessage di
-            // Baileys 7.0.1 gak punya field audio sama sekali — jadi bot belum bisa
-            // ngirim format itu. Sticker + voice note yang nempel adalah cara
-            // paling dekat yang didukung resmi oleh library.
-            if (lower === '.sv' || capLow === '.sv' || lower === '.stikersuara' || capLow === '.stikersuara') {
-                const hasVid = isVideo || isQVideo || isGif || isQGif;
-                if (!hasVid) {
-                    await balas(
-                        '🔊 *Sticker Bersuara*\n\n' +
-                        '1. Kirim video dengan caption *.sv*\n' +
-                        '   _atau_ reply video lalu ketik *.sv*\n' +
-                        '2. Bot kirim sticker animasi + voice note suaranya\n\n' +
-                        '_Maks 8 detik pertama video yang dipakai._'
-                    );
-                    return;
-                }
-                const cdSv = cooldown(senderNum, 'sv', CD.sv);
-                if (cdSv) { await balas(`⏳ Cooldown .sv — tunggu *${cdSv} detik* lagi`); return; }
-
-                const buf = await getVideoBuffer();
-                if (!buf) { await balas('⚠️ Video gagal diambil. Coba kirim ulang videonya.'); return; }
-
-                const inp = tmp('mp4');
-                fs.writeFileSync(inp, buf);
-                let stickerPath = null, audio = null;
-                try {
-                    if (!(await hasAudioStream(inp))) {
-                        await balas('🔇 Video ini gak ada suaranya.\nPakai *.vs* buat sticker animasi biasa.');
-                        return;
-                    }
-                    await balas('🔊 Bikin sticker bersuara...');
-                    const st = await stickerFromVideoFile(inp);
-                    stickerPath = st.path;
-                    audio = await extractStickerAudio(inp, st.seconds);
-
-                    const sentSticker = await sock.sendMessage(jidChat, { sticker: fs.readFileSync(stickerPath) }, { quoted: msg });
-                    logBot(sentSticker);
-                    const sentAudio = await sock.sendMessage(jidChat, {
-                        audio: fs.readFileSync(audio.path),
-                        mimetype: audio.mimetype,
-                        ptt: audio.ptt,
-                    }, { quoted: sentSticker || msg });
-                    logBot(sentAudio);
-                } catch (e) {
-                    await balas(`⚠️ Gagal bikin sticker bersuara: ${(e.message || '').split('\n').filter(Boolean).slice(-1)[0] || e.message}`);
-                } finally {
-                    clean(inp, stickerPath, audio?.path);
-                }
-                return;
-            }
-
             if (lower === '.toimg') {
                 const buf = await getStickerBuffer();
                 if (!buf) { await balas('⚠️ Kirim/reply sticker lalu ketik .toimg'); return; }
@@ -6789,6 +6741,18 @@ async function startBot() {
 
 
         } catch (err) { console.error('Handler error:', err); }
+    };
+
+    // Pola dari example.ts resmi Baileys:
+    //  - type 'notify' = pesan baru real-time → diproses.
+    //  - type 'append' = pesan yang dikirim bot sendiri, atau pesan yang numpuk
+    //    selama bot offline → TIDAK diproses (cuma disimpan buat getMessage), biar
+    //    bot gak bales rentetan command lama tiap habis reconnect.
+    //  - Satu event bisa bawa beberapa pesan → semuanya diproses, bukan cuma [0].
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        for (const m of messages) if (m?.message) rawMsgPut(m);
+        if (type !== 'notify') return;
+        await Promise.all(messages.map(handleIncoming));
     });
 }
 
