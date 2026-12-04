@@ -3599,6 +3599,26 @@ let cacheClearedBoot = false; // guard biar clearCache(startup) cuma sekali pas 
 // data download (url/directPath/mediaKey) dari salinan media di reply (quotedMessage),
 // jadi .vv gak bisa download dari quote — harus dari pesan aslinya pas baru masuk.
 // key = id pesan asli (== contextInfo.stanzaId pas di-reply). Maks 50 entri, TTL 1 jam.
+// Salinan pesan mentah terakhir (buat .inspect — owner bisa lihat struktur pesan
+// format baru WA, mis. sticker bersuara, langsung dari pesan aslinya).
+const rawMsgCache = new Map();
+const RAW_MSG_MAX = 300;
+function rawMsgPut(msg) {
+    if (!msg?.key?.id) return;
+    rawMsgCache.set(msg.key.id, msg);
+    if (rawMsgCache.size > RAW_MSG_MAX) rawMsgCache.delete(rawMsgCache.keys().next().value);
+}
+// JSON pesan: field biner dipendekin, Long jadi string.
+function dumpMsgJson(obj) {
+    return JSON.stringify(obj, (k, v) => {
+        if (v && typeof v === 'object' && (v instanceof Uint8Array || v.type === 'Buffer' && Array.isArray(v.data)))
+            return `<bytes ${v.length ?? v.data.length}>`;
+        if (v && typeof v === 'object' && typeof v.low === 'number' && typeof v.high === 'number' && typeof v.toString === 'function')
+            return v.toString();
+        return v;
+    }, 1);
+}
+
 const vvCache = new Map();
 const VV_CACHE_MAX    = 50;
 const VV_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -3807,6 +3827,7 @@ async function startBot() {
                 console.log(`🐌 [LAG] Pesan telat ${(deliveryDelayMs/1000).toFixed(1)}s sampai ke Baileys — kemungkinan WA server/jaringan, bukan kode bot.`);
             }
             if (!msg?.message) return;
+            rawMsgPut(msg);
 
             const mc = msg.message;
 
@@ -4427,6 +4448,19 @@ async function startBot() {
             }
 
             // !whoami — debug owner detection
+            // .inspect — (owner) reply pesan apa aja → bot kirim struktur pesannya.
+            // Dipakai buat ngecek format pesan baru WA (mis. sticker bersuara).
+            if (lower === '.inspect' && isOwner) {
+                const ci = mc.extendedTextMessage?.contextInfo;
+                if (!ci?.stanzaId) { await balas('Reply pesan yang mau dicek, lalu ketik .inspect'); return; }
+                const full = rawMsgCache.get(ci.stanzaId);
+                const src  = full ? full.message : ci.quotedMessage;
+                const json = dumpMsgJson(src || {});
+                console.log(`[INSPECT] ${ci.stanzaId} (${full ? 'pesan asli' : 'salinan quote'}):\n${json}`);
+                await balas(`🔬 *Struktur pesan* (${full ? 'pesan asli' : 'salinan dari reply — bisa kurang lengkap'})\n\n\`\`\`${json.slice(0, 3500)}\`\`\`${json.length > 3500 ? '\n_(kepotong, lengkapnya di pm2 logs)_' : ''}`);
+                return;
+            }
+
             if (lower === '.whoami') {
                 await balas(
                     `🔍 *Debug Identitas*\n\n` +
