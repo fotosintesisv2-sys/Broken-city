@@ -3602,7 +3602,7 @@ const MENU_SECTIONS = [
     { key: 'sticker', alias: ['stiker', 's'], icon: '🎨', title: 'STICKER', items: [
         ['.s',               'Gambar → sticker'],
         ['.vs',              'Video/GIF → sticker animasi'],
-        ['.sv [detik]',      'Video → sticker *bersuara* (maks 30 dtk)'],
+        ['.sv [detik]',      'Video → sticker *bersuara* (pilih bentuk, maks 30 dtk)'],
         ['.svkotak [detik]', 'Sama kayak .sv, tapi sticker kotak penuh (video dipotong tengah)'],
         ['.toimg',           'Sticker → gambar'],
         ['.tovid',           'Sticker animasi → video'],
@@ -5615,28 +5615,14 @@ async function startBot() {
             //          └ audioMessage (field 26) — suaranya, OGG/Opus
             // Baileys belum punya helper buat ini, jadi stickernya & audionya
             // di-upload terpisah lalu dirakit manual dan dikirim via relayMessage.
-            // .sv / .stikersuara = video utuh; .svkotak = dipotong tengah jadi kotak penuh.
-            const SV_RE = /^\.(?:sv|stikersuara)(kotak)?(?:\s+(\d+))?$/;
-            const svCmd = SV_RE.exec(lower.trim()) || SV_RE.exec((capLow || '').trim());
-            if (svCmd) {
-                // Panjang sticker (animasi + suara, sama panjang biar sinkron): default
-                // batas WA 30 dtk atau sepanjang videonya kalau lebih pendek; `.sv 10` = 10 dtk.
-                const svAudioSec = Math.min(Math.max(parseInt(svCmd[2] || '', 10) || SOUND_STICKER_MAX_MS / 1000, 1), SOUND_STICKER_MAX_MS / 1000);
-                const hasVid = isVideo || isQVideo || isGif || isQGif;
-                if (!hasVid) {
-                    await balas(
-                        '🔊 *Sticker Bersuara*\n\n' +
-                        'Kirim video dengan caption *.sv*\n' +
-                        '_atau_ reply video lalu ketik *.sv*\n\n' +
-                        '_Maks 30 detik, gambar & suara sinkron (atur: *.sv 10* = 10 detik). Makin panjang, kualitas gambar makin turun biar muat._\n' +
-                        '_Pakai *.svkotak* biar stickernya kotak penuh (video dipotong tengah)._'
-                    );
-                    return;
-                }
+            // Bikin & kirim sticker bersuara. getBuf: ambil buffer video; square: kotak
+            // penuh (video dipotong tengah) atau sesuai ukuran video; sec: panjang (dtk).
+            // Dipakai langsung oleh .svkotak, dan oleh tombol pilihan bentuk dari .sv.
+            const doSoundSticker = async (getBuf, square, sec) => {
                 const cdSv = cooldown(senderNum, 'sv', CD.sv);
                 if (cdSv) { await balas(`⏳ Cooldown .sv — tunggu *${cdSv} detik* lagi`); return; }
 
-                const buf = await getVideoBuffer();
+                const buf = await getBuf();
                 if (!buf) { await balas('⚠️ Video gagal diambil. Coba kirim ulang videonya.'); return; }
 
                 const inp = tmp('mp4');
@@ -5651,8 +5637,8 @@ async function startBot() {
                     // Tiap langkah dicatat di pm2 logs ([SV] ...) + dibatasi waktunya.
                     const t0 = Date.now();
                     const step = (name) => { svStep = name; console.log(`[SV] ${name} (+${((Date.now() - t0) / 1000).toFixed(1)}s)`); };
-                    step(`encode sticker (target ${svAudioSec}s)`);
-                    const st = await withTimeout(soundStickerFromVideo(inp, svAudioSec, { square: !!svCmd[1] }), 420000, 'Encode sticker');
+                    step(`encode sticker (target ${sec}s)`);
+                    const st = await withTimeout(soundStickerFromVideo(inp, sec, { square }), 420000, 'Encode sticker');
                     stickerPath = st.path;
                     step(`ambil audio (${st.seconds.toFixed(2)}s, sama dengan animasi)`);
                     audioPath = await withTimeout(extractStickerAudio(inp, st.seconds), 60000, 'Ambil audio');
@@ -5719,7 +5705,7 @@ async function startBot() {
                     const ack = await ackP;
                     console.log(`[SV] ack server: ${JSON.stringify(ack)} (total ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
                     if (ack.ok !== false && st.shortened) {
-                        await balas(`ℹ️ Videonya terlalu berat buat sticker ${svAudioSec} detik, jadi dipendekin ke *${st.seconds.toFixed(1)} detik* biar muat (batas ukuran sticker WA ~1 MB).`);
+                        await balas(`ℹ️ Videonya terlalu berat buat sticker ${sec} detik, jadi dipendekin ke *${st.seconds.toFixed(1)} detik* biar muat (batas ukuran sticker WA ~1 MB).`);
                     }
                     if (ack.ok === false) {
                         await balas(`⚠️ Server WhatsApp nolak sticker bersuaranya (kode ${ack.error}).\nKirim screenshot ini ke yang ngurus bot.`);
@@ -5732,6 +5718,69 @@ async function startBot() {
                 } finally {
                     clean(inp, stickerPath, audioPath);
                 }
+            };
+
+            // Tombol pilihan bentuk dari menu .sv (id balik sebagai teks: svmk_<token>_<bentuk>)
+            {
+                const mSvBtn = lower.match(/^svmk_([a-z0-9]+)_(ori|kotak)$/);
+                if (mSvBtn) {
+                    const [, token, shape] = mSvBtn;
+                    const pending = pendingDownloads.get(token);
+                    pendingDownloads.delete(token); // sekali pakai
+                    if (!pending || pending.type !== 'sv' || (Date.now() - pending.ts) > PENDING_TTL_MS) {
+                        await balas('⌛ Menu ini sudah kadaluarsa. Kirim ulang videonya dengan caption *.sv* ya.');
+                        return;
+                    }
+                    if (pending.senderNum !== senderNum) {
+                        pendingDownloads.set(token, pending); // biar yang punya masih bisa milih
+                        await balas('🚫 Menu ini bukan buat kamu — kirim .sv sendiri buat munculin menu.');
+                        return;
+                    }
+                    const src = pending.srcMsg;
+                    await doSoundSticker(() => downloadBuffer(src, src.message.videoMessage, 'video'), shape === 'kotak', pending.sec);
+                    return;
+                }
+            }
+
+            // .sv / .stikersuara = video utuh; .svkotak = dipotong tengah jadi kotak penuh.
+            const SV_RE = /^\.(?:sv|stikersuara)(kotak)?(?:\s+(\d+))?$/;
+            const svCmd = SV_RE.exec(lower.trim()) || SV_RE.exec((capLow || '').trim());
+            if (svCmd) {
+                // Panjang sticker (animasi + suara, sama panjang biar sinkron): default
+                // batas WA 30 dtk atau sepanjang videonya kalau lebih pendek; `.sv 10` = 10 dtk.
+                const svAudioSec = Math.min(Math.max(parseInt(svCmd[2] || '', 10) || SOUND_STICKER_MAX_MS / 1000, 1), SOUND_STICKER_MAX_MS / 1000);
+                const hasVid = isVideo || isQVideo || isGif || isQGif;
+                if (!hasVid) {
+                    await balas(
+                        '🔊 *Sticker Bersuara*\n\n' +
+                        'Kirim video dengan caption *.sv*\n' +
+                        '_atau_ reply video lalu ketik *.sv*\n\n' +
+                        '_Maks 30 detik, gambar & suara sinkron (atur: *.sv 10* = 10 detik). Makin panjang, kualitas gambar makin turun biar muat._\n' +
+                        '_Pakai *.svkotak* biar stickernya kotak penuh (video dipotong tengah)._'
+                    );
+                    return;
+                }
+                // .svkotak: bentuk udah jelas → langsung bikin.
+                if (svCmd[1]) { await doSoundSticker(getVideoBuffer, true, svAudioSec); return; }
+
+                // .sv: tanya dulu bentuknya lewat 2 tombol. Pesan video-nya disimpan
+                // (bukan buffer-nya) — di-download pas tombol dipencet.
+                const token = genToken();
+                const srcMsg = (isVideo || isGif)
+                    ? { message: mcEffective, key: msg.key }
+                    : { message: quoted, key: msg.key };
+                pendingDownloads.set(token, { type: 'sv', srcMsg, sec: svAudioSec, senderNum, jidChat, ts: Date.now() });
+                await sendButtons(sock, jidChat, {
+                    title: '🔊 Sticker Bersuara',
+                    text: 'Stickernya mau bentuknya gimana?\n\n' +
+                          '📐 *Sesuai ukuran video* — videonya utuh, gak ada yang kepotong (sisi yang kosong jadi transparan)\n\n' +
+                          '⬛ *Kotak* — kotak penuh kayak sticker pada umumnya (video dipotong bagian tengahnya)',
+                    footer: 'Menu berlaku 5 menit',
+                    buttons: [
+                        { id: `svmk_${token}_ori`,   text: '📐 Sesuai ukuran video' },
+                        { id: `svmk_${token}_kotak`, text: '⬛ Kotak' },
+                    ],
+                }, { quoted: msg });
                 return;
             }
 
