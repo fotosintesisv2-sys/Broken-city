@@ -69,9 +69,12 @@ const CFG = {
     SOCIALKIT_KEY: env('SOCIALKIT_KEY'),
     // SerpApi (serpapi.com) — dipakai buat .pin (cari gambar random dari Pinterest)
     SERPAPI_KEY:  env('SERPAPI_KEY'),
-    // remove.bg — dua key, kalau key pertama kena limit (402/403) otomatis pindah ke key kedua
+    // remove.bg (lama, pindah ke Canva 1 Des 2026) — dipakai paling akhir di .rb
     REMOVEBG_KEY:   env('REMOVEBG_KEY'),
     REMOVEBG_KEY_2: env('REMOVEBG_KEY_2'),
+    // .rb pengganti remove.bg (dua-duanya gratis, daftar tanpa kartu):
+    POOF_KEY:     env('POOF_KEY'),      // poof.bg — 100 gambar/bulan resolusi penuh
+    BGCLEAR_KEY:  env('BGCLEAR_KEY'),   // bgclear.ai — preview (maks 800px) tanpa batas bulanan
     SS_API_KEY:   env('SS_API_KEY'),                     // screenshotapi.net (.ss metode 1)
     GIPHY_KEY:    env('GIPHY_KEY'),   // .pinvid & .stickerly (developers.giphy.com, gratis)
     PIXABAY_KEY:  env('PIXABAY_KEY'),                    // .img metode 1 (opsional)
@@ -97,7 +100,8 @@ const CFG = {
 const dbg = (...a) => { if (CFG.DEBUG) console.log(...a); };
 
 {
-    const kosong = ['GROQ_KEY', 'RAPIDAPI_KEY', 'SERPAPI_KEY', 'REMOVEBG_KEY', 'GIPHY_KEY'].filter(k => !CFG[k]);
+    const kosong = ['GROQ_KEY', 'RAPIDAPI_KEY', 'SERPAPI_KEY', 'GIPHY_KEY'].filter(k => !CFG[k]);
+    if (!CFG.POOF_KEY && !CFG.BGCLEAR_KEY && !CFG.REMOVEBG_KEY) kosong.push('POOF_KEY/BGCLEAR_KEY (.rb)');
     if (kosong.length) console.log(`⚠️ [ENV] Key belum diisi di .env: ${kosong.join(', ')} — fitur yang butuh key ini bakal gagal.`);
 }
 if (!fs.existsSync(CFG.DL_DIR)) fs.mkdirSync(CFG.DL_DIR, { recursive: true });
@@ -3545,6 +3549,32 @@ const pendingDownloads = new Map();
 const PENDING_TTL_MS   = 5 * 60 * 1000; // menu basi setelah 5 menit
 function genToken() { return Math.random().toString(36).slice(2, 8); }
 
+// ── Penyedia .rb (hapus background), dicoba berurutan ───────────────────────
+// 1. poof.bg  — gratis 100 gambar/bulan, resolusi penuh (header x-api-key)
+// 2. bgclear  — gratis tanpa batas bulanan, ukuran preview (sisi terpanjang
+//               maks 800px), maks 10 request/menit (header Bearer)
+// 3. remove.bg — key lama (layanannya pindah ke Canva per 1 Des 2026)
+function rbImageForm(field, buf, extra = {}) {
+    const form = new FormData();
+    form.append(field, buf, { filename: 'image.jpg', contentType: 'image/jpeg' });
+    for (const [k, v] of Object.entries(extra)) form.append(k, v);
+    return form;
+}
+const RB_PROVIDERS = [
+    { name: 'poof.bg', url: 'https://api.poof.bg/v1/remove',
+      keys: () => [CFG.POOF_KEY],
+      form: (buf) => rbImageForm('file', buf),
+      headers: (key) => ({ 'x-api-key': key }) },
+    { name: 'bgclear', url: 'https://www.bgclear.ai/api/v1/remove',
+      keys: () => [CFG.BGCLEAR_KEY],
+      form: (buf) => rbImageForm('image_file', buf, { size: 'preview' }),
+      headers: (key) => ({ Authorization: `Bearer ${key}` }) },
+    { name: 'remove.bg', url: 'https://api.remove.bg/v1.0/removebg',
+      keys: () => [CFG.REMOVEBG_KEY, CFG.REMOVEBG_KEY_2],
+      form: (buf) => rbImageForm('image_file', buf, { size: 'auto' }),
+      headers: (key) => ({ 'X-Api-Key': key }) },
+];
+
 // ── Menu tombol (banner + kredit) ────────────────────────────────────────────
 // Banner dipasang sebagai gambar header di atas tombol. Catatan: kalau header
 // berisi gambar, WhatsApp/malvin-btns tidak menampilkan `title`, jadi judul
@@ -5601,36 +5631,35 @@ async function startBot() {
                 const buf = await getImageBuffer();
                 if (!buf) { await balas('⚠️ Kirim/reply gambar lalu ketik .rb'); return; }
                 await balas('🖼️ Hapus background...');
-                // Coba REMOVEBG_KEY dulu; kalau kuota habis (402) atau key invalid (403),
-                // otomatis coba lagi pakai REMOVEBG_KEY_2 sebelum benar-benar gagal.
-                const rbKeys = [CFG.REMOVEBG_KEY, CFG.REMOVEBG_KEY_2].filter(Boolean);
-                let lastErr, lastStatus;
-                let done = false;
-                for (const key of rbKeys) {
-                    const form = new FormData();
-                    form.append('image_file', buf, { filename: 'image.jpg', contentType: 'image/jpeg' });
-                    form.append('size', 'auto');
-                    try {
-                        const r   = await axios.post('https://api.remove.bg/v1.0/removebg', form, {
-                            headers: { ...form.getHeaders(), 'X-Api-Key': key },
-                            responseType: 'arraybuffer', timeout: 60000,
-                        });
-                        const out = tmp('png'); fs.writeFileSync(out, r.data);
-                        await kirimGambar(out, '✅ Background dihapus');
-                        done = true;
-                        break;
-                    } catch (e) {
-                        lastErr = e;
-                        lastStatus = e.response?.status;
-                        // 402 (kuota habis) / 403 (key invalid) → lanjut coba key berikutnya
-                        if (lastStatus !== 402 && lastStatus !== 403) break;
+                // Dicoba berurutan; kalau satu gagal (key kosong/salah, kuota habis,
+                // rate limit, server error) otomatis lanjut ke berikutnya.
+                const errs = [];
+                for (const prov of RB_PROVIDERS) {
+                    for (const key of prov.keys().filter(Boolean)) {
+                        try {
+                            const form = prov.form(buf);
+                            const r = await axios.post(prov.url, form, {
+                                headers: { ...form.getHeaders(), 'Content-Length': form.getLengthSync(), ...prov.headers(key) },
+                                responseType: 'arraybuffer', timeout: 60000,
+                                maxContentLength: 25 * 1024 * 1024,
+                            });
+                            const ct = String(r.headers['content-type'] || '');
+                            if (!ct.startsWith('image/')) throw new Error(`balasan bukan gambar (${ct || '?'})`);
+                            const out = tmp(ct.includes('webp') ? 'webp' : ct.includes('jpeg') ? 'jpg' : 'png');
+                            fs.writeFileSync(out, r.data);
+                            await kirimGambar(out, '✅ Background dihapus');
+                            return;
+                        } catch (e) {
+                            const st = e.response?.status;
+                            const why = st === 401 || st === 403 ? 'key salah' : st === 402 ? 'kuota habis'
+                                : st === 429 ? 'kena limit, coba lagi bentar' : st ? `HTTP ${st}` : e.message;
+                            console.warn(`[rb] ${prov.name} gagal: ${why}`);
+                            errs.push(`${prov.name}: ${why}`);
+                        }
                     }
                 }
-                if (!done) {
-                    if (lastStatus === 402)      await balas('⚠️ Kuota semua API remove.bg habis. Tunggu reset bulanan atau tambah REMOVEBG_KEY baru.');
-                    else if (lastStatus === 403) await balas('⚠️ Semua REMOVEBG_KEY tidak valid/expired. Cek lagi API key-nya.');
-                    else                          await balas(`⚠️ Gagal: ${lastErr?.message}`);
-                }
+                if (!errs.length) await balas('⚠️ Belum ada API key hapus background. Isi POOF_KEY atau BGCLEAR_KEY di .env (gratis).');
+                else await balas(`⚠️ Gagal hapus background:\n• ${errs.join('\n• ')}`);
                 return;
             }
 
