@@ -1738,7 +1738,14 @@ function webpAnimDurationMs(buf) {
 // dipakai buat nebak & lompatin anak tangga yang pasti masih kegedean (encode
 // di HP lambat). Kalau tangga terbawah pun kegedean, durasinya dipendekin.
 // Return { path, seconds (durasi animasi persis), shortened, cfg }.
+// Paling atas = paling halus. Ukuran file naik lurus sama fps (diukur: 30fps
+// ≈ 3x, 60fps ≈ 6x dari 10fps), jadi fps tinggi cuma muat buat video pendek —
+// tangga yang perkiraannya kegedean otomatis dilewati. fps di atas fps asli
+// video juga dilewati (cuma frame dobel, file bengkak tanpa lebih halus).
 const SOUND_STICKER_LADDER = [
+    { fps: 60, size: 512, q: 60 },
+    { fps: 30, size: 512, q: 60 },
+    { fps: 20, size: 512, q: 60 },
     { fps: 10, size: 512, q: 60 },
     { fps: 8,  size: 448, q: 55 },
     { fps: 6,  size: 384, q: 50 },
@@ -1762,17 +1769,28 @@ async function soundStickerFromVideo(inp, targetSec, { square = false } = {}) {
     const predict = (a) => last ? last.bytes * (a.fps / last.a.fps) * (a.size / last.a.size) ** 2 * (t / last.t) * 0.94 ** (last.a.q - a.q) : 0;
     // Video panjang: encode sampel 3 detik dulu buat nebak, daripada langsung
     // encode penuh di kualitas tertinggi yang ujungnya kegedean (lambat di HP).
-    if (t > 4) {
-        const top = SOUND_STICKER_LADDER[0], probe = tmp('webp');
+    // fps asli video (r_frame_rate, mis. "30/1" / "30000/1001").
+    let srcFps = 0;
+    try {
+        const r = (await cmd(`ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "${inp}"`)).trim();
+        const [nu, de] = r.split('/').map(Number);
+        srcFps = de > 0 ? nu / de : nu || 0;
+    } catch {}
+    const ladder = SOUND_STICKER_LADDER.filter((a, i) => i === SOUND_STICKER_LADDER.length - 1 || !(srcFps > 0) || a.fps <= srcFps + 1);
+    // Sampel pakai 10fps (murah di HP) lalu ditebak ke fps lain; selalu jalan
+    // biar tangga fps tinggi yang gak bakal muat gak di-encode sia-sia.
+    {
+        const base = ladder.find(a => a.fps === 10) || ladder[0], probe = tmp('webp');
+        const ps = Math.min(3, t);
         try {
-            await encode(top, 3, probe);
-            last = { a: top, t: 3, bytes: fs.statSync(probe).size };
-            console.log(`[SV] sampel 3s → ${Math.round(last.bytes / 1024)}KB, perkiraan ${t.toFixed(0)}s: ${Math.round(predict(top) / 1024)}KB`);
+            await encode(base, ps, probe);
+            last = { a: base, t: ps, bytes: fs.statSync(probe).size };
+            console.log(`[SV] sumber ${srcFps ? srcFps.toFixed(0) + 'fps' : 'fps ?'}, sampel ${ps.toFixed(1)}s → ${Math.round(last.bytes / 1024)}KB, perkiraan ${t.toFixed(0)}s@10fps: ${Math.round(predict(base) / 1024)}KB`);
         } catch {} finally { clean(probe); }
     }
     let lastErr = null;
     for (let round = 0; round < 4; round++) {
-        for (const a of SOUND_STICKER_LADDER) {
+        for (const a of ladder) {
             if (last && predict(a) > STICKER_MAX_BYTES * 1.1) continue;
             const out = tmp('webp');
             try {

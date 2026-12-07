@@ -57,6 +57,11 @@ yang suaranya ada di dalam sticker itu sendiri (maks 30 detik, gambar & suara
 sama panjang). `.svkotak` langsung bikin versi kotak tanpa menu, dan
 `.sv 10` membatasi panjangnya jadi 10 detik.
 
+fps dipilih otomatis setinggi yang masih muat di batas ukuran sticker (~950 KB):
+video pendek bisa 30–60 fps (tidak melebihi fps asli video), video panjang
+turun ke 10 fps atau lebih rendah. Mau lebih halus? Pakai durasi pendek,
+mis. `.sv 4`.
+
 Butuh **Baileys 7.1.1** (skema protobuf baru yang kenal `audioStickerMessage`)
 dan ffmpeg dengan `libopus` (ffmpeg Termux sudah ada). Penerima juga harus
 pakai WhatsApp versi yang sudah dapat fitur sticker bersuara.
