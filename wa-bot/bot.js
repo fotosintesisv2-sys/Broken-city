@@ -3545,6 +3545,39 @@ const pendingDownloads = new Map();
 const PENDING_TTL_MS   = 5 * 60 * 1000; // menu basi setelah 5 menit
 function genToken() { return Math.random().toString(36).slice(2, 8); }
 
+// ── Menu tombol (banner + kredit) ────────────────────────────────────────────
+// Banner dipasang sebagai gambar header di atas tombol. Catatan: kalau header
+// berisi gambar, WhatsApp/malvin-btns tidak menampilkan `title`, jadi judul
+// ditaruh tebal di baris pertama teks. Kalau file banner tidak ada / gagal
+// dikirim, menu tetap dikirim tanpa gambar (pakai `title` biasa).
+const MENU_BANNER_FILE = path.join(__dirname, 'assets', 'banner.jpg');
+const MENU_CREDIT      = 'dibuat oleh tt:@Unity_Enjoyer';
+let _menuBanner; // undefined = belum dicek, null = tidak ada
+function menuBanner() {
+    if (_menuBanner !== undefined) return _menuBanner;
+    try {
+        _menuBanner = fs.readFileSync(MENU_BANNER_FILE);
+    } catch {
+        console.warn(`[menu] banner tidak ditemukan (${MENU_BANNER_FILE}), menu dikirim tanpa gambar.`);
+        _menuBanner = null;
+    }
+    return _menuBanner;
+}
+
+async function sendMenu(sock, jid, { title, text, buttons }, opts) {
+    const footer = `${MENU_CREDIT} • aktif 5 menit`;
+    const banner = menuBanner();
+    if (banner) {
+        try {
+            await sendButtons(sock, jid, { image: { buffer: banner }, text: `*${title}*\n\n${text}`, footer, buttons }, opts);
+            return;
+        } catch (e) {
+            console.warn('[menu] kirim dengan banner gagal, coba tanpa gambar:', e.message);
+        }
+    }
+    await sendButtons(sock, jid, { title, text, footer, buttons }, opts);
+}
+
 function cooldown(userId, cmd, secs) {
     const key = `${userId}|${cmd}`;
     const now  = Date.now();
@@ -5025,10 +5058,13 @@ async function startBot() {
 
                 const token = genToken();
                 pendingDownloads.set(token, { type: 'yt', url, senderNum, jidChat, ts: Date.now() });
-                await sendButtons(sock, jidChat, {
-                    title: '📺 YouTube Downloader',
-                    text: `Pilih kualitas buat link ini:\n${url}`,
-                    footer: 'Menu berlaku 5 menit',
+                await sendMenu(sock, jidChat, {
+                    title: '📺 YOUTUBE DOWNLOADER',
+                    text: `🔗 ${url}\n\n` +
+                          'Mau download dalam bentuk apa?\n\n' +
+                          '🎬 *Video 1080p* — jernih, ukuran file pas\n' +
+                          '💎 *Video 2K/4K* — kualitas paling tinggi yang ada\n' +
+                          '🎵 *Audio MP3* — suaranya aja',
                     buttons: [
                         { id: `ytdl_${token}_full`,  text: '🎬 Video 1080p' },
                         { id: `ytdl_${token}_4k`,    text: '💎 Video 2K/4K' },
@@ -5045,10 +5081,12 @@ async function startBot() {
 
                 const token = genToken();
                 pendingDownloads.set(token, { type: 'tt', url, senderNum, jidChat, ts: Date.now() });
-                await sendButtons(sock, jidChat, {
-                    title: '🎵 TikTok Downloader',
-                    text: `Pilih format buat link ini:\n${url}`,
-                    footer: 'Menu berlaku 5 menit',
+                await sendMenu(sock, jidChat, {
+                    title: '🎵 TIKTOK DOWNLOADER',
+                    text: `🔗 ${url}\n\n` +
+                          'Mau download dalam bentuk apa?\n\n' +
+                          '🎬 *Download MP4* — videonya\n' +
+                          '🎵 *Audio Only* — suaranya aja',
                     buttons: [
                         { id: `ttdl_${token}_video`, text: '🎬 Download MP4' },
                         { id: `ttdl_${token}_audio`, text: '🎵 Audio Only' },
@@ -5770,12 +5808,12 @@ async function startBot() {
                     ? { message: mcEffective, key: msg.key }
                     : { message: quoted, key: msg.key };
                 pendingDownloads.set(token, { type: 'sv', srcMsg, sec: svAudioSec, senderNum, jidChat, ts: Date.now() });
-                await sendButtons(sock, jidChat, {
-                    title: '🔊 Sticker Bersuara',
-                    text: 'Stickernya mau bentuknya gimana?\n\n' +
-                          '📐 *Sesuai ukuran video* — videonya utuh, gak ada yang kepotong (sisi yang kosong jadi transparan)\n\n' +
-                          '⬛ *Kotak* — kotak penuh kayak sticker pada umumnya (video dipotong bagian tengahnya)',
-                    footer: 'Menu berlaku 5 menit',
+                await sendMenu(sock, jidChat, {
+                    title: '🔊 STICKER BERSUARA',
+                    text: `⏱️ Durasi: maks ${svAudioSec} detik\n\n` +
+                          'Stickernya mau bentuk apa?\n\n' +
+                          '📐 *Sesuai ukuran video* — videonya utuh, gak ada yang kepotong (sisi kosong jadi transparan)\n\n' +
+                          '⬛ *Kotak* — kotak penuh kayak sticker biasa (video dipotong bagian tengahnya)',
                     buttons: [
                         { id: `svmk_${token}_ori`,   text: '📐 Sesuai ukuran video' },
                         { id: `svmk_${token}_kotak`, text: '⬛ Kotak' },

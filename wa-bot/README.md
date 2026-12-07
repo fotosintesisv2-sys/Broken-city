@@ -51,12 +51,21 @@ lagi (dulu di-`require` tapi gak pernah dipakai — cuma makan RAM). Butuh juga
 ## Sticker bersuara (`.sv`)
 
 Kirim video dengan caption **`.sv`** (atau reply video lalu ketik `.sv`).
-Bot kirim **1 sticker bersuara** pakai format asli WhatsApp: sticker animasi
-(8 detik pertama video) yang suaranya ada di dalam sticker itu sendiri.
+Bot munculin menu 2 tombol buat milih bentuk (sesuai ukuran video / kotak),
+lalu kirim **1 sticker bersuara** pakai format asli WhatsApp: sticker animasi
+yang suaranya ada di dalam sticker itu sendiri (maks 30 detik, gambar & suara
+sama panjang). `.svkotak` langsung bikin versi kotak tanpa menu, dan
+`.sv 10` membatasi panjangnya jadi 10 detik.
 
 Butuh **Baileys 7.1.1** (skema protobuf baru yang kenal `audioStickerMessage`)
 dan ffmpeg dengan `libopus` (ffmpeg Termux sudah ada). Penerima juga harus
 pakai WhatsApp versi yang sudah dapat fitur sticker bersuara.
+
+## Banner menu tombol
+
+Menu tombol (`.yt`, `.tt`, `.sv`) pakai gambar `assets/banner.jpg` sebagai
+banner di atas tombol. Ganti file itu kalau mau banner lain (JPG, ±16:9 /
+3:2, usahakan < 200 KB). Kalau filenya gak ada, menu tetap jalan tanpa gambar.
 
 ## Hosting gratis 24 jam
 
