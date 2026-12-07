@@ -61,6 +61,11 @@ const env = (k, def = '') => (process.env[k] ?? def).trim();
 const CFG = {
     GROQ_KEY:     env('GROQ_KEY'),                       // .ai / .magi / fallback .ocr
     GROQ_MODEL:   env('GROQ_MODEL', 'openai/gpt-oss-120b'),
+    // .ai pakai penyedia lain (format OpenAI /chat/completions), mis. model
+    // Qwen uncensored/abliterated. Kosong = .ai pakai Groq kayak biasa.
+    AI_BASE_URL:  env('AI_BASE_URL').replace(/\/+$/, ''),   // mis. https://xxx/v1 atau http://127.0.0.1:11434/v1 (Ollama)
+    AI_KEY:       env('AI_KEY'),                         // boleh kosong (Ollama lokal)
+    AI_MODEL:     env('AI_MODEL'),
     // Model Groq yang bisa baca gambar (.magi + foto, fallback .ocr).
     // qwen/qwen3.6-27b udah dihapus Groq ("does not exist") — dicek Des 2026.
     GROQ_VISION_MODEL: env('GROQ_VISION_MODEL', 'qwen/qwen3.8-27b'),
@@ -328,6 +333,33 @@ async function groqChat(messages) {
         { headers: { Authorization: `Bearer ${CFG.GROQ_KEY}`, 'Content-Type': 'application/json' }, timeout: 60000 }
     );
     return r.data.choices[0].message.content;
+}
+
+// Model "thinking" (Qwen3 dll) suka nyelipin <think>...</think> di jawaban.
+const stripThink = (t) => String(t || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim();
+
+// .ai: pakai AI_BASE_URL/AI_MODEL kalau diisi; kalau error, cadangan ke Groq.
+async function aiChat(messages) {
+    if (CFG.AI_BASE_URL && CFG.AI_MODEL) {
+        try {
+            const headers = { 'Content-Type': 'application/json' };
+            if (CFG.AI_KEY) headers.Authorization = `Bearer ${CFG.AI_KEY}`;
+            const r = await axios.post(`${CFG.AI_BASE_URL}/chat/completions`,
+                { model: CFG.AI_MODEL, messages, max_tokens: 1024, temperature: 0.7 },
+                { headers, timeout: 120000 });
+            const out = stripThink(r.data?.choices?.[0]?.message?.content);
+            if (!out) throw new Error('jawaban kosong');
+            return out;
+        } catch (e) {
+            const st = e.response?.status;
+            const why = st === 401 || st === 403 ? 'AI_KEY ditolak' : st === 404 ? 'AI_MODEL / AI_BASE_URL salah'
+                : st === 402 ? 'saldo habis' : st === 429 ? 'kena limit' : st ? `HTTP ${st}` : e.message;
+            console.warn(`[ai] ${CFG.AI_MODEL} gagal (${why})${CFG.GROQ_KEY ? ', pakai Groq' : ''}`);
+            if (!CFG.GROQ_KEY) throw new Error(`AI utama gagal: ${why}`);
+            return `${stripThink(await groqChat(messages))}\n\n_⚠️ AI utama error (${why}), dijawab Groq._`;
+        }
+    }
+    return stripThink(await groqChat(messages));
 }
 
 // ============================================================
@@ -6288,7 +6320,7 @@ async function startBot() {
                     hist.push({ role: 'user', content: pesan });
                     if (hist.length > 20) hist.splice(0, hist.length - 20);
                     const sys   = { role: 'system', content: 'Kamu asisten WhatsApp yang membantu dan ramah. Jawab dalam bahasa Indonesia.' };
-                    const reply = await groqChat([sys, ...hist]);
+                    const reply = await aiChat([sys, ...hist]);
                     hist.push({ role: 'assistant', content: reply });
                     await balas(reply);
                 } catch (e) { await balas(`⚠️ AI error: ${groqErr(e)}`); }
