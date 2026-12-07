@@ -18,10 +18,11 @@ const {
     generateWAMessageFromContent,   // dipakai menu carousel
     prepareWAMessageMedia,          // upload gambar kartu carousel
     isJidBroadcast,                 // shouldIgnoreJid: skip status@broadcast & broadcast list
+    proto,                          // enum MediaKeyDomain buat .sv
 } = require('baileys');
 const { sendButtons } = require('malvin-btns'); // tombol interaktif — core 'baileys' gak support ini native
 const { Boom }  = require('@hapi/boom');
-const { randomBytes } = require('crypto');
+const { randomBytes, randomUUID } = require('crypto');
 const pino      = require('pino');
 const qrcode    = require('qrcode-terminal');
 const yts       = require('yt-search');
@@ -1671,13 +1672,21 @@ const STICKER_MAX_BYTES = 950 * 1024; // WhatsApp nolak/nge-lag sticker animasi 
 
 // Inti konversi: file video di disk -> webp animasi. Return { path, seconds }
 // dengan seconds = durasi animasi yang beneran kepakai.
-async function stickerFromVideoFile(inp) {
-    const attempts = [
-        { t: 8, fps: 15, size: 512 },
-        { t: 7, fps: 12, size: 460 },
-        { t: 6, fps: 10, size: 400 },
-        { t: 5, fps: 8,  size: 320 },
-    ];
+const STICKER_VIDEO_ATTEMPTS = [
+    { t: 8, fps: 15, size: 512 },
+    { t: 7, fps: 12, size: 460 },
+    { t: 6, fps: 10, size: 400 },
+    { t: 5, fps: 8,  size: 320 },
+];
+// Sticker bersuara asli WA (dicek pakai .inspect): 512x512, 10 fps. 10 fps juga
+// ~1/3 lebih kecil & lebih cepat di-encode daripada 15 fps.
+const SOUND_STICKER_ATTEMPTS = [
+    { t: 8, fps: 10, size: 512 },
+    { t: 6, fps: 10, size: 512 },
+    { t: 5, fps: 10, size: 400 },
+    { t: 4, fps: 8,  size: 320 },
+];
+async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS) {
 
     let srcDur = 0;
     try { srcDur = await getAudioDuration(inp); } catch {}   // ffprobe format=duration, aman buat video juga
@@ -1721,6 +1730,33 @@ async function hasAudioStream(file) {
         const o = await cmd(`ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "${file}"`);
         return o.trim().length > 0;
     } catch { return false; }
+}
+
+// Tempel chunk EXIF metadata sticker WhatsApp ke webp (format persis sama dengan
+// sticker bersuara asli: TIFF big-endian, 1 tag 0x5741 "WA" berisi JSON).
+// Butuh webp extended (VP8X) — output animasi ffmpeg selalu VP8X.
+function webpAddExif(buf, meta) {
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP' || buf.toString('ascii', 12, 16) !== 'VP8X') {
+        throw new Error('webp bukan format VP8X, EXIF gak bisa ditempel');
+    }
+    const json = Buffer.from(JSON.stringify(meta), 'utf8');
+    const head = Buffer.from([0x4d, 0x4d, 0x00, 0x2a, 0, 0, 0, 8, 0, 1, 0x57, 0x41, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x1a, 0, 0, 0, 0]);
+    head.writeUInt32BE(json.length, 14);
+    const exif = Buffer.concat([head, json]);
+    // Buang chunk EXIF lama kalau ada, lalu tempel yang baru di akhir.
+    const parts = [buf.subarray(0, 12)];
+    for (let i = 12; i + 8 <= buf.length;) {
+        const n = buf.readUInt32LE(i + 4), end = Math.min(buf.length, i + 8 + n + (n & 1));
+        if (buf.toString('ascii', i, i + 4) !== 'EXIF') parts.push(buf.subarray(i, end));
+        i = end;
+    }
+    const chunk = Buffer.alloc(8 + exif.length + (exif.length & 1));
+    chunk.write('EXIF', 0, 'ascii'); chunk.writeUInt32LE(exif.length, 4); exif.copy(chunk, 8);
+    parts.push(chunk);
+    const out = Buffer.concat(parts);
+    out[20] |= 0x08;                       // VP8X flag: ada EXIF
+    out.writeUInt32LE(out.length - 8, 4);  // ukuran RIFF
+    return out;
 }
 
 // Ambil audio dari video buat sticker bersuara: OGG/Opus mono 48 kHz, dipotong
@@ -5492,19 +5528,46 @@ async function startBot() {
                         return;
                     }
                     await balas('🔊 Bikin sticker bersuara...');
-                    const st = await stickerFromVideoFile(inp);
+                    const st = await stickerFromVideoFile(inp, SOUND_STICKER_ATTEMPTS);
                     stickerPath = st.path;
                     audioPath = await extractStickerAudio(inp, st.seconds);
+                    const stickerBuf = webpAddExif(fs.readFileSync(stickerPath), {
+                        'sticker-pack-id': randomUUID(),
+                        'sticker-pack-name': 'Sticker Bersuara',
+                        'sticker-pack-publisher': '',
+                        emojis: ['🔊'],
+                        'is-from-user-created-pack': 1,
+                    });
 
                     const upOpts = { upload: sock.waUploadToServer };
                     const [{ stickerMessage }, { audioMessage }] = await Promise.all([
-                        prepareWAMessageMedia({ sticker: fs.readFileSync(stickerPath) }, upOpts),
+                        prepareWAMessageMedia({ sticker: stickerBuf }, upOpts),
                         prepareWAMessageMedia({ audio: fs.readFileSync(audioPath), mimetype: 'audio/ogg; codecs=opus', ptt: false }, upOpts),
                     ]);
                     const waMsg = generateWAMessageFromContent(jidChat, {
                         audioStickerMessage: {
                             message: {
-                                stickerMessage: { ...stickerMessage, isAnimated: true, audioMessage },
+                                // Field tambahan disamain dengan sticker bersuara asli dari
+                                // HP (hasil .inspect): emojis, dimensi 64, flag false/0, dan
+                                // mediaDomainInfo E2EE yang isinya mediaKey sticker itu sendiri.
+                                stickerMessage: {
+                                    ...stickerMessage,
+                                    height: 64,
+                                    width: 64,
+                                    isAnimated: true,
+                                    isAvatar: false,
+                                    isAiSticker: false,
+                                    isLottie: false,
+                                    premium: 0,
+                                    emojis: '🔊',
+                                    contextInfo: {
+                                        mediaDomainInfo: {
+                                            mediaKeyDomain: proto.MediaKeyDomain.MEDIA_KEY_DOMAIN_E2EE,
+                                            e2EeMediaKey: stickerMessage.mediaKey,
+                                        },
+                                    },
+                                    audioMessage,
+                                },
                             },
                         },
                         messageContextInfo: { messageSecret: randomBytes(32) },
