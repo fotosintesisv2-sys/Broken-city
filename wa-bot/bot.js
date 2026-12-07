@@ -1775,12 +1775,14 @@ function withTimeout(promise, ms, label) {
 function waitServerAck(sock, id, ms) {
     return new Promise((resolve) => {
         const ev = 'CB:ack,class:message';
+        let t = null;
+        let on = null;
         const done = (v) => { clearTimeout(t); sock.ws.off(ev, on); resolve(v); };
-        const on = (node) => {
+        on = (node) => {
             if (node?.attrs?.id !== id) return;
             done(node.attrs.error ? { ok: false, error: node.attrs.error } : { ok: true });
         };
-        const t = setTimeout(() => done({ ok: null }), ms);
+        t = setTimeout(() => done({ ok: null }), ms);
         sock.ws.on(ev, on);
     });
 }
