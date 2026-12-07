@@ -1759,6 +1759,32 @@ function webpAddExif(buf, meta) {
     return out;
 }
 
+// Promise dengan batas waktu: kalau lewat, reject dengan pesan yang nyebut
+// langkahnya — biar .sv gak pernah diam tanpa kabar.
+function withTimeout(promise, ms, label) {
+    let t;
+    return Promise.race([
+        promise,
+        new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label} macet (lebih dari ${Math.round(ms / 1000)} detik)`)), ms); }),
+    ]).finally(() => clearTimeout(t));
+}
+
+// Tunggu ack server WA buat pesan `id`. relayMessage() balik duluan tanpa
+// nunggu ack, jadi kalau server nolak pesannya, tanpa ini kita gak tahu sama
+// sekali. Resolve: { ok:true } | { ok:false, error } | { ok:null } (gak ada ack).
+function waitServerAck(sock, id, ms) {
+    return new Promise((resolve) => {
+        const ev = 'CB:ack,class:message';
+        const done = (v) => { clearTimeout(t); sock.ws.off(ev, on); resolve(v); };
+        const on = (node) => {
+            if (node?.attrs?.id !== id) return;
+            done(node.attrs.error ? { ok: false, error: node.attrs.error } : { ok: true });
+        };
+        const t = setTimeout(() => done({ ok: null }), ms);
+        sock.ws.on(ev, on);
+    });
+}
+
 // Ambil audio dari video buat sticker bersuara: OGG/Opus mono 48 kHz, dipotong
 // sepanjang `seconds` (= panjang animasi sticker). Opus dipakai karena itu codec
 // audio bawaan WhatsApp (voice note); ffmpeg Termux sudah ada libopus.
@@ -5521,16 +5547,21 @@ async function startBot() {
 
                 const inp = tmp('mp4');
                 fs.writeFileSync(inp, buf);
-                let stickerPath = null, audioPath = null;
+                let stickerPath = null, audioPath = null, svStep = 'cek video';
                 try {
                     if (!(await hasAudioStream(inp))) {
                         await balas('🔇 Video ini gak ada suaranya.\nPakai *.vs* buat sticker animasi biasa.');
                         return;
                     }
                     await balas('🔊 Bikin sticker bersuara...');
-                    const st = await stickerFromVideoFile(inp, SOUND_STICKER_ATTEMPTS);
+                    // Tiap langkah dicatat di pm2 logs ([SV] ...) + dibatasi waktunya.
+                    const t0 = Date.now();
+                    const step = (name) => { svStep = name; console.log(`[SV] ${name} (+${((Date.now() - t0) / 1000).toFixed(1)}s)`); };
+                    step('encode sticker');
+                    const st = await withTimeout(stickerFromVideoFile(inp, SOUND_STICKER_ATTEMPTS), 180000, 'Encode sticker');
                     stickerPath = st.path;
-                    audioPath = await extractStickerAudio(inp, st.seconds);
+                    step('ambil audio');
+                    audioPath = await withTimeout(extractStickerAudio(inp, st.seconds), 60000, 'Ambil audio');
                     const stickerBuf = webpAddExif(fs.readFileSync(stickerPath), {
                         'sticker-pack-id': randomUUID(),
                         'sticker-pack-name': 'Sticker Bersuara',
@@ -5539,11 +5570,13 @@ async function startBot() {
                         'is-from-user-created-pack': 1,
                     });
 
-                    const upOpts = { upload: sock.waUploadToServer };
-                    const [{ stickerMessage }, { audioMessage }] = await Promise.all([
+                    step(`upload (sticker ${Math.round(stickerBuf.length / 1024)}KB + audio)`);
+                    // mediaUploadTimeoutMs: tanpa ini request upload Baileys gak punya timeout.
+                    const upOpts = { upload: sock.waUploadToServer, mediaUploadTimeoutMs: 60000 };
+                    const [{ stickerMessage }, { audioMessage }] = await withTimeout(Promise.all([
                         prepareWAMessageMedia({ sticker: stickerBuf }, upOpts),
                         prepareWAMessageMedia({ audio: fs.readFileSync(audioPath), mimetype: 'audio/ogg; codecs=opus', ptt: false }, upOpts),
-                    ]);
+                    ]), 150000, 'Upload media');
                     const waMsg = generateWAMessageFromContent(jidChat, {
                         audioStickerMessage: {
                             message: {
@@ -5572,16 +5605,33 @@ async function startBot() {
                         },
                         messageContextInfo: { messageSecret: randomBytes(32) },
                     }, { userJid: sock.user?.id });
-                    // type 'media' kayak sticker biasa (default Baileys bakal nulis 'text'
-                    // karena belum kenal audioStickerMessage).
-                    await sock.relayMessage(jidChat, waMsg.message, {
+                    // Sticker bersuara asli dikirim dengan stanza type=media + mediatype=sticker
+                    // (dicek pakai .inspect). Baileys cuma nulis mediatype kalau
+                    // message.stickerMessage ada di level atas — buat audioStickerMessage
+                    // gak ada, jadi mediatype-nya kosong. Triknya: taruh `stickerMessage`
+                    // di PROTOTYPE objek pesan. getMediaType() Baileys bisa baca (→ 'sticker',
+                    // type → 'media'), tapi encoder protobuf cuma nge-encode properti milik
+                    // sendiri (hasOwnProperty), jadi isi pesan yang dikirim tetap sama.
+                    const relayMsg = Object.assign(Object.create({ stickerMessage: true }), waMsg.message);
+                    rawMsgPut({ ...waMsg, message: relayMsg }); // getMessage() retry juga kebawa mediatype-nya
+                    step('kirim');
+                    const ackP = waitServerAck(sock, waMsg.key.id, 30000);
+                    await withTimeout(sock.relayMessage(jidChat, relayMsg, {
                         messageId: waMsg.key.id,
                         additionalAttributes: { type: 'media' },
-                    });
-                    rawMsgPut(waMsg);   // biar getMessage() bisa kirim ulang kalau ada retry
+                    }), 60000, 'Kirim pesan');
                     logBot(waMsg);      // biar bisa dihapus pakai .del
+                    step('nunggu konfirmasi server');
+                    const ack = await ackP;
+                    console.log(`[SV] ack server: ${JSON.stringify(ack)} (total ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+                    if (ack.ok === false) {
+                        await balas(`⚠️ Server WhatsApp nolak sticker bersuaranya (kode ${ack.error}).\nKirim screenshot ini ke yang ngurus bot.`);
+                    } else if (ack.ok === null) {
+                        await balas('⚠️ Sticker bersuara udah dikirim, tapi server WhatsApp gak ngasih konfirmasi dalam 30 detik. Kalau gak muncul, cek pm2 logs ([SV]).');
+                    }
                 } catch (e) {
-                    await balas(`⚠️ Gagal bikin sticker bersuara: ${(e.message || '').split('\n').filter(Boolean).slice(-1)[0] || e.message}`);
+                    console.error(`[SV] gagal di langkah "${svStep}":`, e);
+                    await balas(`⚠️ Gagal bikin sticker bersuara (langkah: ${svStep}): ${(e.message || '').split('\n').filter(Boolean).slice(-1)[0] || e.message}`);
                 } finally {
                     clean(inp, stickerPath, audioPath);
                 }
