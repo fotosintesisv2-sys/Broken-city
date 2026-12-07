@@ -48,6 +48,16 @@ lagi (dulu di-`require` tapi gak pernah dipakai — cuma makan RAM). Butuh juga
 > Semua API key sekarang dibaca dari `.env`, **bukan** ditulis di `bot.js`,
 > jadi `bot.js` aman di-push ke GitHub. `.env` sudah masuk `.gitignore`.
 
+## Sticker bersuara (`.sv`)
+
+Kirim video dengan caption **`.sv`** (atau reply video lalu ketik `.sv`).
+Bot kirim **1 sticker bersuara** pakai format asli WhatsApp: sticker animasi
+(8 detik pertama video) yang suaranya ada di dalam sticker itu sendiri.
+
+Butuh **Baileys 7.1.1** (skema protobuf baru yang kenal `audioStickerMessage`)
+dan ffmpeg dengan `libopus` (ffmpeg Termux sudah ada). Penerima juga harus
+pakai WhatsApp versi yang sudah dapat fitur sticker bersuara.
+
 ## Hosting gratis 24 jam
 
 | Pilihan | Spek gratis | Catatan |
