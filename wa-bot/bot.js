@@ -1678,17 +1678,18 @@ const STICKER_VIDEO_ATTEMPTS = [
     { t: 6, fps: 10, size: 400 },
     { t: 5, fps: 8,  size: 320 },
 ];
-// Sticker bersuara asli WA (dicek pakai .inspect): 512x512, 10 fps. 10 fps juga
-// ~1/3 lebih kecil & lebih cepat di-encode daripada 15 fps.
-const SOUND_STICKER_ATTEMPTS = [
-    { t: 8, fps: 10, size: 512 },
-    { t: 6, fps: 10, size: 512 },
-    { t: 5, fps: 10, size: 400 },
-    { t: 4, fps: 8,  size: 320 },
-];
-// opts.square: true = video dipotong tengah biar penuh kotak 512x512 (tanpa sisi
-// transparan); false (default) = video utuh, sisa ruang transparan.
-async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS, { square = false } = {}) {
+// Filter ffmpeg video -> frame sticker. square=false: video utuh, sisa ruang
+// transparan. square=true: dipotong tengah biar penuh kotak (.svkotak).
+// fps start_time=0: frame pertama diulang dari detik 0 kalau stream video-nya
+// mulai sedikit telat — biar sejajar dengan audio (lihat extractStickerAudio).
+function stickerVideoFilter(fps, size, square, alignStart = false) {
+    return `fps=${fps}${alignStart ? ':start_time=0' : ''},` + (square
+        ? `scale=${size}:${size}:force_original_aspect_ratio=increase,crop=${size}:${size},setsar=1`
+        : `scale=${size}:${size}:force_original_aspect_ratio=decrease,` +
+          `format=rgba,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1`);
+}
+
+async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS) {
 
     let srcDur = 0;
     try { srcDur = await getAudioDuration(inp); } catch {}   // ffprobe format=duration, aman buat video juga
@@ -1702,10 +1703,7 @@ async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS, { sq
                 // ("Error splitting the argument list: Option not found"). Frame rate
                 // sudah diatur filter fps di bawah, jadi -vsync gak dibutuhkan.
                 `ffmpeg -i "${inp}" -t ${a.t} -an -vcodec libwebp ` +
-                `-filter:v "fps=${a.fps},` + (square
-                    ? `scale=${a.size}:${a.size}:force_original_aspect_ratio=increase,crop=${a.size}:${a.size},setsar=1" `
-                    : `scale=${a.size}:${a.size}:force_original_aspect_ratio=decrease,` +
-                      `format=rgba,pad=${a.size}:${a.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1" `) +
+                `-filter:v "${stickerVideoFilter(a.fps, a.size, false)}" ` +
                 `-loop 0 -preset default -compression_level 6 -q:v 60 "${out}" -y`
             );
             if (fs.statSync(out).size <= STICKER_MAX_BYTES) {
@@ -1716,6 +1714,84 @@ async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS, { sq
         } catch (e) { clean(out); lastErr = new Error(ffErr(e)); }
     }
     throw new Error(lastErr?.message || 'Gagal bikin sticker animasi (video kemungkinan terlalu kompleks/panjang)');
+}
+
+// Total durasi animasi webp (jumlah durasi tiap frame ANMF), dalam ms.
+function webpAnimDurationMs(buf) {
+    let ms = 0;
+    for (let i = 12; i + 8 <= buf.length;) {
+        const n = buf.readUInt32LE(i + 4);
+        if (buf.toString('ascii', i, i + 4) === 'ANMF' && n >= 16) ms += buf.readUIntLE(i + 8 + 12, 3);
+        i += 8 + n + (n & 1);
+    }
+    return ms;
+}
+
+// Sticker bersuara: animasi SEPANJANG suaranya (maks 30 dtk), biar gambar & suara
+// sinkron — bukan animasi pendek yang nge-loop. Supaya tetap muat di batas ukuran
+// sticker, kualitas diturunin bertahap (fps -> resolusi -> q). Tangga dimulai dari
+// format sticker bersuara asli WA (512px, 10 fps). Ukuran percobaan sebelumnya
+// dipakai buat nebak & lompatin anak tangga yang pasti masih kegedean (encode
+// di HP lambat). Kalau tangga terbawah pun kegedean, durasinya dipendekin.
+// Return { path, seconds (durasi animasi persis), shortened, cfg }.
+const SOUND_STICKER_LADDER = [
+    { fps: 10, size: 512, q: 60 },
+    { fps: 8,  size: 448, q: 55 },
+    { fps: 6,  size: 384, q: 50 },
+    { fps: 5,  size: 320, q: 45 },
+    { fps: 4,  size: 320, q: 40 },
+    { fps: 4,  size: 256, q: 35 },
+];
+async function soundStickerFromVideo(inp, targetSec, { square = false } = {}) {
+    let srcDur = 0;
+    try { srcDur = await getAudioDuration(inp); } catch {}
+    const wanted = Math.max(1, srcDur > 0 ? Math.min(targetSec, srcDur) : targetSec);
+    let t = wanted;
+    const encode = (a, sec, out) => cmd(
+        `ffmpeg -y -i "${inp}" -t ${sec.toFixed(2)} -an -vcodec libwebp ` +
+        `-filter:v "${stickerVideoFilter(a.fps, a.size, square, true)}" ` +
+        `-loop 0 -preset default -compression_level 6 -q:v ${a.q} "${out}"`
+    );
+    let last = null; // { a, t, bytes } — ukuran hasil encode terakhir (patokan tebakan)
+    // Tebakan ukuran: sebanding fps, luas frame, durasi; tiap turun 1 poin q
+    // ukuran ~x0.94 (diukur: q60->q50 ≈ setengahnya).
+    const predict = (a) => last ? last.bytes * (a.fps / last.a.fps) * (a.size / last.a.size) ** 2 * (t / last.t) * 0.94 ** (last.a.q - a.q) : 0;
+    // Video panjang: encode sampel 3 detik dulu buat nebak, daripada langsung
+    // encode penuh di kualitas tertinggi yang ujungnya kegedean (lambat di HP).
+    if (t > 4) {
+        const top = SOUND_STICKER_LADDER[0], probe = tmp('webp');
+        try {
+            await encode(top, 3, probe);
+            last = { a: top, t: 3, bytes: fs.statSync(probe).size };
+            console.log(`[SV] sampel 3s → ${Math.round(last.bytes / 1024)}KB, perkiraan ${t.toFixed(0)}s: ${Math.round(predict(top) / 1024)}KB`);
+        } catch {} finally { clean(probe); }
+    }
+    let lastErr = null;
+    for (let round = 0; round < 4; round++) {
+        for (const a of SOUND_STICKER_LADDER) {
+            if (last && predict(a) > STICKER_MAX_BYTES * 1.1) continue;
+            const out = tmp('webp');
+            try {
+                await encode(a, t, out);
+                const buf = fs.readFileSync(out);
+                console.log(`[SV] encode ${t.toFixed(1)}s ${a.fps}fps ${a.size}px q${a.q} → ${Math.round(buf.length / 1024)}KB`);
+                if (buf.length <= STICKER_MAX_BYTES) {
+                    const ms = webpAnimDurationMs(buf);
+                    return { path: out, seconds: ms > 0 ? ms / 1000 : t, shortened: t < wanted - 0.05, cfg: a };
+                }
+                last = { a, t, bytes: buf.length };
+            } catch (e) { lastErr = new Error(ffErr(e)); }
+            clean(out);
+        }
+        if (!last) break; // gak ada satupun yang berhasil di-encode → error ffmpeg
+        // Tangga terbawah pun kegedean → pendekin durasi sesuai perkiraan ukurannya.
+        const smallest = SOUND_STICKER_LADDER[SOUND_STICKER_LADDER.length - 1];
+        const est = predict(smallest);
+        const nt = Math.floor(t * (STICKER_MAX_BYTES / est) * 0.9 * 10) / 10;
+        if (!(nt >= 1) || nt >= t) break;
+        t = nt;
+    }
+    throw new Error(lastErr?.message || 'Video terlalu berat buat dijadiin sticker (coba durasi lebih pendek, mis. .sv 5)');
 }
 
 async function videoToAnimatedSticker(buf) {
@@ -1799,7 +1875,11 @@ async function extractStickerAudio(inp, seconds) {
     const sec = Math.min(Math.max(0.5, Number(seconds) || 8), SOUND_STICKER_MAX_MS / 1000);
     const out = tmp('ogg');
     try {
-        await cmd(`ffmpeg -y -i "${inp}" -t ${sec.toFixed(2)} -vn -map 0:a:0 -ac 1 -ar 48000 -c:a libopus -b:a 64k -vbr on "${out}"`);
+        // aresample async+first_pts=0: kalau stream audio mulai lebih telat dari
+        // video (umum di MP4 hasil edit/TikTok), awalnya diisi hening, bukan
+        // dimajuin — jadi tetap sejajar dengan animasi (fps start_time=0).
+        // -t = durasi animasi persis (dari webp), biar panjangnya sama.
+        await cmd(`ffmpeg -y -i "${inp}" -map 0:a:0 -vn -af "aresample=async=1:first_pts=0" -t ${sec.toFixed(3)} -ac 1 -ar 48000 -c:a libopus -b:a 64k -vbr on "${out}"`);
     } catch (e) { clean(out); throw new Error(`Gagal ambil audio (butuh ffmpeg dengan libopus): ${ffErr(e)}`); }
     if (!fs.existsSync(out) || fs.statSync(out).size < 200) { clean(out); throw new Error('Gagal ambil audio dari video'); }
     return out;
@@ -3522,7 +3602,7 @@ const MENU_SECTIONS = [
     { key: 'sticker', alias: ['stiker', 's'], icon: '🎨', title: 'STICKER', items: [
         ['.s',               'Gambar → sticker'],
         ['.vs',              'Video/GIF → sticker animasi'],
-        ['.sv [detik]',      'Video → sticker *bersuara* (suara maks 30 dtk)'],
+        ['.sv [detik]',      'Video → sticker *bersuara* (maks 30 dtk)'],
         ['.svkotak [detik]', 'Sama kayak .sv, tapi sticker kotak penuh (video dipotong tengah)'],
         ['.toimg',           'Sticker → gambar'],
         ['.tovid',           'Sticker animasi → video'],
@@ -5539,9 +5619,8 @@ async function startBot() {
             const SV_RE = /^\.(?:sv|stikersuara)(kotak)?(?:\s+(\d+))?$/;
             const svCmd = SV_RE.exec(lower.trim()) || SV_RE.exec((capLow || '').trim());
             if (svCmd) {
-                // Panjang suara: default batas WA (30 dtk) atau sepanjang videonya kalau
-                // lebih pendek; `.sv 10` = 10 detik. Animasi tetap maks 8 dtk & nge-loop
-                // (lebih panjang bikin file sticker lewat batas ukuran WA).
+                // Panjang sticker (animasi + suara, sama panjang biar sinkron): default
+                // batas WA 30 dtk atau sepanjang videonya kalau lebih pendek; `.sv 10` = 10 dtk.
                 const svAudioSec = Math.min(Math.max(parseInt(svCmd[2] || '', 10) || SOUND_STICKER_MAX_MS / 1000, 1), SOUND_STICKER_MAX_MS / 1000);
                 const hasVid = isVideo || isQVideo || isGif || isQGif;
                 if (!hasVid) {
@@ -5549,7 +5628,7 @@ async function startBot() {
                         '🔊 *Sticker Bersuara*\n\n' +
                         'Kirim video dengan caption *.sv*\n' +
                         '_atau_ reply video lalu ketik *.sv*\n\n' +
-                        '_Suara maks 30 detik (atur: *.sv 10* = 10 detik). Animasi 8 detik pertama, nge-loop._\n' +
+                        '_Maks 30 detik, gambar & suara sinkron (atur: *.sv 10* = 10 detik). Makin panjang, kualitas gambar makin turun biar muat._\n' +
                         '_Pakai *.svkotak* biar stickernya kotak penuh (video dipotong tengah)._'
                     );
                     return;
@@ -5572,11 +5651,11 @@ async function startBot() {
                     // Tiap langkah dicatat di pm2 logs ([SV] ...) + dibatasi waktunya.
                     const t0 = Date.now();
                     const step = (name) => { svStep = name; console.log(`[SV] ${name} (+${((Date.now() - t0) / 1000).toFixed(1)}s)`); };
-                    step('encode sticker');
-                    const st = await withTimeout(stickerFromVideoFile(inp, SOUND_STICKER_ATTEMPTS, { square: !!svCmd[1] }), 180000, 'Encode sticker');
+                    step(`encode sticker (target ${svAudioSec}s)`);
+                    const st = await withTimeout(soundStickerFromVideo(inp, svAudioSec, { square: !!svCmd[1] }), 420000, 'Encode sticker');
                     stickerPath = st.path;
-                    step('ambil audio');
-                    audioPath = await withTimeout(extractStickerAudio(inp, svAudioSec), 60000, 'Ambil audio');
+                    step(`ambil audio (${st.seconds.toFixed(2)}s, sama dengan animasi)`);
+                    audioPath = await withTimeout(extractStickerAudio(inp, st.seconds), 60000, 'Ambil audio');
                     const stickerBuf = webpAddExif(fs.readFileSync(stickerPath), {
                         'sticker-pack-id': randomUUID(),
                         'sticker-pack-name': 'Sticker Bersuara',
@@ -5639,6 +5718,9 @@ async function startBot() {
                     step('nunggu konfirmasi server');
                     const ack = await ackP;
                     console.log(`[SV] ack server: ${JSON.stringify(ack)} (total ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+                    if (ack.ok !== false && st.shortened) {
+                        await balas(`ℹ️ Videonya terlalu berat buat sticker ${svAudioSec} detik, jadi dipendekin ke *${st.seconds.toFixed(1)} detik* biar muat (batas ukuran sticker WA ~1 MB).`);
+                    }
                     if (ack.ok === false) {
                         await balas(`⚠️ Server WhatsApp nolak sticker bersuaranya (kode ${ack.error}).\nKirim screenshot ini ke yang ngurus bot.`);
                     } else if (ack.ok === null) {
