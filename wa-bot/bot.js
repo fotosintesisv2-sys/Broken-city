@@ -1686,7 +1686,9 @@ const SOUND_STICKER_ATTEMPTS = [
     { t: 5, fps: 10, size: 400 },
     { t: 4, fps: 8,  size: 320 },
 ];
-async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS) {
+// opts.square: true = video dipotong tengah biar penuh kotak 512x512 (tanpa sisi
+// transparan); false (default) = video utuh, sisa ruang transparan.
+async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS, { square = false } = {}) {
 
     let srcDur = 0;
     try { srcDur = await getAudioDuration(inp); } catch {}   // ffprobe format=duration, aman buat video juga
@@ -1700,8 +1702,10 @@ async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS) {
                 // ("Error splitting the argument list: Option not found"). Frame rate
                 // sudah diatur filter fps di bawah, jadi -vsync gak dibutuhkan.
                 `ffmpeg -i "${inp}" -t ${a.t} -an -vcodec libwebp ` +
-                `-filter:v "fps=${a.fps},scale=${a.size}:${a.size}:force_original_aspect_ratio=decrease,` +
-                `format=rgba,pad=${a.size}:${a.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1" ` +
+                `-filter:v "fps=${a.fps},` + (square
+                    ? `scale=${a.size}:${a.size}:force_original_aspect_ratio=increase,crop=${a.size}:${a.size},setsar=1" `
+                    : `scale=${a.size}:${a.size}:force_original_aspect_ratio=decrease,` +
+                      `format=rgba,pad=${a.size}:${a.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1" `) +
                 `-loop 0 -preset default -compression_level 6 -q:v 60 "${out}" -y`
             );
             if (fs.statSync(out).size <= STICKER_MAX_BYTES) {
@@ -3519,6 +3523,7 @@ const MENU_SECTIONS = [
         ['.s',               'Gambar → sticker'],
         ['.vs',              'Video/GIF → sticker animasi'],
         ['.sv [detik]',      'Video → sticker *bersuara* (suara maks 30 dtk)'],
+        ['.svkotak [detik]', 'Sama kayak .sv, tapi sticker kotak penuh (video dipotong tengah)'],
         ['.toimg',           'Sticker → gambar'],
         ['.tovid',           'Sticker animasi → video'],
         ['.brat <teks>',     'Sticker teks ala "brat"'],
@@ -5530,19 +5535,22 @@ async function startBot() {
             //          └ audioMessage (field 26) — suaranya, OGG/Opus
             // Baileys belum punya helper buat ini, jadi stickernya & audionya
             // di-upload terpisah lalu dirakit manual dan dikirim via relayMessage.
-            const svCmd = /^\.(?:sv|stikersuara)(?:\s+(\d+))?$/.exec(lower.trim()) || /^\.(?:sv|stikersuara)(?:\s+(\d+))?$/.exec((capLow || '').trim());
+            // .sv / .stikersuara = video utuh; .svkotak = dipotong tengah jadi kotak penuh.
+            const SV_RE = /^\.(?:sv|stikersuara)(kotak)?(?:\s+(\d+))?$/;
+            const svCmd = SV_RE.exec(lower.trim()) || SV_RE.exec((capLow || '').trim());
             if (svCmd) {
                 // Panjang suara: default batas WA (30 dtk) atau sepanjang videonya kalau
                 // lebih pendek; `.sv 10` = 10 detik. Animasi tetap maks 8 dtk & nge-loop
                 // (lebih panjang bikin file sticker lewat batas ukuran WA).
-                const svAudioSec = Math.min(Math.max(parseInt(svCmd[1] || '', 10) || SOUND_STICKER_MAX_MS / 1000, 1), SOUND_STICKER_MAX_MS / 1000);
+                const svAudioSec = Math.min(Math.max(parseInt(svCmd[2] || '', 10) || SOUND_STICKER_MAX_MS / 1000, 1), SOUND_STICKER_MAX_MS / 1000);
                 const hasVid = isVideo || isQVideo || isGif || isQGif;
                 if (!hasVid) {
                     await balas(
                         '🔊 *Sticker Bersuara*\n\n' +
                         'Kirim video dengan caption *.sv*\n' +
                         '_atau_ reply video lalu ketik *.sv*\n\n' +
-                        '_Suara maks 30 detik (atur: *.sv 10* = 10 detik). Animasi 8 detik pertama, nge-loop._'
+                        '_Suara maks 30 detik (atur: *.sv 10* = 10 detik). Animasi 8 detik pertama, nge-loop._\n' +
+                        '_Pakai *.svkotak* biar stickernya kotak penuh (video dipotong tengah)._'
                     );
                     return;
                 }
@@ -5565,7 +5573,7 @@ async function startBot() {
                     const t0 = Date.now();
                     const step = (name) => { svStep = name; console.log(`[SV] ${name} (+${((Date.now() - t0) / 1000).toFixed(1)}s)`); };
                     step('encode sticker');
-                    const st = await withTimeout(stickerFromVideoFile(inp, SOUND_STICKER_ATTEMPTS), 180000, 'Encode sticker');
+                    const st = await withTimeout(stickerFromVideoFile(inp, SOUND_STICKER_ATTEMPTS, { square: !!svCmd[1] }), 180000, 'Encode sticker');
                     stickerPath = st.path;
                     step('ambil audio');
                     audioPath = await withTimeout(extractStickerAudio(inp, svAudioSec), 60000, 'Ambil audio');
