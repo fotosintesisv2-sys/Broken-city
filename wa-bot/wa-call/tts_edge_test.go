@@ -22,6 +22,9 @@ class Communicate:
             raise ValueError("ditolak server")
         self.args = (text, voice, rate, pitch)
     async def save(self, out):
+        if self.args[0] == "LAMBAT":
+            import asyncio
+            await asyncio.sleep(3)
         with open(os.environ["FAKE_MP3"], "rb") as f, open(out, "wb") as o:
             o.write(f.read())
         with open(out + ".args", "w") as a:
@@ -59,7 +62,7 @@ func TestEdgeHelperAndSpeakSource(t *testing.T) {
 	if err := e.start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { e.mu.Lock(); e.killLocked(); e.mu.Unlock() }()
+	defer e.stopForTest()
 	if e.version != "fake-1" {
 		t.Fatalf("versi = %q", e.version)
 	}
@@ -67,9 +70,9 @@ func TestEdgeHelperAndSpeakSource(t *testing.T) {
 	edgeEng = e
 	defer func() { edgeEng = old }()
 
-	cfg := config{TTS: "edge", TTSVoice: "id-ID-ArdiNeural", TTSRate: "+20%", TTSPitch: "-15Hz", TTSLang: "id"}
+	cfg := config{TTS: "edge", TTSVoice: "id-ID-ArdiNeural", TTSRate: "+20%", TTSPitch: "-15Hz", TTSLang: "id", TTSWait: 5 * time.Second}
 	out := filepath.Join(t.TempDir(), "a.mp3")
-	if err := e.synth(context.Background(), cfg, `Yo "Budi", heh`, out); err != nil {
+	if err := e.synth(context.Background(), cfg, `Yo "Budi", heh`, out, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	args, _ := os.ReadFile(out + ".args")
@@ -94,18 +97,28 @@ func TestEdgeHelperAndSpeakSource(t *testing.T) {
 		t.Fatalf("audio hasil decode %.2f dtk, harusnya ~0,6", sec)
 	}
 
-	// Helper mati di tengah jalan → kalimat berikutnya tetap jadi (dijalanin ulang).
+	// Helper mati di tengah jalan → kalimat itu gagal cepet (jatuh ke Google),
+	// helper dinyalain ulang di belakang, kalimat berikutnya pakai Edge lagi.
 	e.mu.Lock()
-	e.cmd.Process.Kill()
-	dead := e.dead
+	p := e.proc
 	e.mu.Unlock()
-	select {
-	case <-dead:
-	case <-time.After(5 * time.Second):
-		t.Fatal("helper gak mati")
+	p.cmd.Process.Kill()
+	<-p.dead
+	t0 := time.Now()
+	if err := e.synth(context.Background(), cfg, "lagi", filepath.Join(t.TempDir(), "b.mp3"), 5*time.Second); err == nil {
+		t.Fatal("pas helper mati harusnya gagal cepet")
+	} else if time.Since(t0) > time.Second {
+		t.Fatalf("gagalnya lama: %v", time.Since(t0))
 	}
-	if err := e.synth(context.Background(), cfg, "lagi", filepath.Join(t.TempDir(), "b.mp3")); err != nil {
-		t.Fatalf("abis helper mati harusnya dijalanin ulang: %v", err)
+	var err2 error
+	for i := 0; i < 100; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if err2 = e.synth(context.Background(), cfg, "lagi", filepath.Join(t.TempDir(), "c.mp3"), 5*time.Second); err2 == nil {
+			break
+		}
+	}
+	if err2 != nil {
+		t.Fatalf("helper gak nyala lagi: %v", err2)
 	}
 }
 
@@ -116,7 +129,7 @@ func TestEdgeFailureFallsBackToGoogle(t *testing.T) {
 	if err := e.start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { e.mu.Lock(); e.killLocked(); e.mu.Unlock() }()
+	defer e.stopForTest()
 	old := edgeEng
 	edgeEng = e
 	defer func() { edgeEng = old }()
@@ -132,7 +145,7 @@ func TestEdgeFailureFallsBackToGoogle(t *testing.T) {
 	ttsBase = srv.URL
 	defer func() { ttsBase = oldBase }()
 
-	cfg := config{TTS: "edge", TTSVoice: "v", TTSRate: "+0%", TTSPitch: "+0Hz", TTSLang: "id"}
+	cfg := config{TTS: "edge", TTSVoice: "v", TTSRate: "+0%", TTSPitch: "+0Hz", TTSLang: "id", TTSWait: 3 * time.Second}
 	src, err := speakSource(context.Background(), cfg, "GAGAL")
 	if err != nil {
 		t.Fatalf("harusnya jatuh ke Google: %v", err)
@@ -151,5 +164,76 @@ func TestEdgeNotInstalled(t *testing.T) {
 	err := e.start()
 	if err == nil || !strings.Contains(err.Error(), "ModuleNotFoundError") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func (e *edgeTTS) stopForTest() {
+	e.mu.Lock()
+	p := e.proc
+	e.proc = nil
+	e.mu.Unlock()
+	if p != nil {
+		p.cmd.Process.Kill()
+	}
+}
+
+// Edge nyangkut: maksimal nunggu TTSWait, kalimat lain gak ketahan, dan
+// abis 2x gagal Edge diistirahatin (langsung Google, gak nunggu lagi).
+func TestEdgeSlowDoesNotBlock(t *testing.T) {
+	mp3 := fakeEdgeEnv(t)
+	e := &edgeTTS{py: "python3"}
+	if err := e.start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.stopForTest()
+	old := edgeEng
+	edgeEng = e
+	defer func() { edgeEng = old }()
+	data, _ := os.ReadFile(mp3)
+	var googleHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		googleHits.Add(1)
+		w.Write(data)
+	}))
+	defer srv.Close()
+	oldBase := ttsBase
+	ttsBase = srv.URL
+	defer func() { ttsBase = oldBase }()
+
+	cfg := config{TTS: "edge", TTSVoice: "v", TTSRate: "+0%", TTSPitch: "+0Hz", TTSLang: "id", TTSWait: 300 * time.Millisecond}
+	t0 := time.Now()
+	src, err := speakSource(context.Background(), cfg, "LAMBAT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+	if d := time.Since(t0); d > 2*time.Second {
+		t.Fatalf("nunggu Edge kelamaan: %v", d)
+	}
+	// kalimat biasa abis itu tetap pakai Edge (helper gak ketahan yang nyangkut)
+	before := googleHits.Load()
+	src, err = speakSource(context.Background(), cfg, "biasa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+	if googleHits.Load() != before {
+		t.Fatal("kalimat biasa harusnya tetap lewat Edge")
+	}
+	// 2x nyangkut berturut-turut → Edge diistirahatin
+	speakSource(context.Background(), cfg, "LAMBAT")
+	speakSource(context.Background(), cfg, "LAMBAT")
+	if e.usable() {
+		t.Fatal("abis 2x gagal berturut-turut Edge harusnya diistirahatin")
+	}
+	t1 := time.Now()
+	before = googleHits.Load()
+	src, err = speakSource(context.Background(), cfg, "LAMBAT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+	if googleHits.Load() == before || time.Since(t1) > 200*time.Millisecond {
+		t.Fatalf("pas diistirahatin harusnya langsung Google (%v)", time.Since(t1))
 	}
 }

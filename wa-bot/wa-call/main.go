@@ -73,6 +73,7 @@ type config struct {
 	TTSVoice  string
 	TTSRate   string
 	TTSPitch  string
+	TTSWait   time.Duration // maksimal nunggu suara Edge sebelum pindah ke Google
 	Python    string
 	TZ        *time.Location
 	Reasoning string
@@ -206,6 +207,7 @@ func loadConfig() config {
 		TTSVoice:  envOr("CALL_TTS_VOICE", "id-ID-ArdiNeural"),
 		TTSRate:   envOr("CALL_TTS_RATE", "+20%"),
 		TTSPitch:  envOr("CALL_TTS_PITCH", "-15Hz"),
+		TTSWait:   envMillis("CALL_TTS_TIMEOUT_MS", 3500),
 		Python:    envOr("CALL_PYTHON", "python3"),
 		TZ:        loadTZ(),
 		Reasoning: envOr("CALL_REASONING", "low"),
@@ -539,15 +541,17 @@ func ttsFetch(ctx context.Context, cfg config, part string) ([]byte, error) {
 // speakSource: teks → suara. Pakai Edge (natural) kalau siap; kalau gagal,
 // kalimat itu diucapin pakai Google biar telepon gak diam.
 func speakSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {
-	if cfg.TTS == "edge" && edgeEng != nil {
+	if cfg.TTS == "edge" && edgeEng != nil && edgeEng.usable() {
 		src, err := edgeSource(ctx, cfg, text)
 		if err == nil {
+			edgeEng.result(nil)
 			return src, nil
 		}
 		if ctx.Err() != nil {
 			return nil, err
 		}
 		fmt.Printf("⚠️ suara Edge gagal (%v), kalimat ini pakai suara Google\n", err)
+		edgeEng.result(err)
 	}
 	return googleSource(ctx, cfg, text)
 }
@@ -562,7 +566,7 @@ func edgeSource(ctx context.Context, cfg config, text string) (meowcaller.AudioS
 	}
 	f.Close()
 	q := &seqSource{files: []string{f.Name()}}
-	if err := edgeEng.synth(ctx, cfg, text, f.Name()); err != nil {
+	if err := edgeEng.synth(ctx, cfg, text, f.Name(), cfg.TTSWait); err != nil {
 		q.Close()
 		return nil, err
 	}
@@ -1075,6 +1079,14 @@ func (s *session) turn(pcm []float32, sp *spec) {
 	s.saidHi = true
 	s.mu.Unlock()
 
+	defer func() {
+		s.mu.Lock()
+		quiet := s.lastLoud
+		s.mu.Unlock()
+		if !quiet.IsZero() {
+			fmt.Printf("[call %s] ⏱ total %.1f dtk dari kamu diam sampai bot ngomong\n", s.who, time.Since(quiet).Seconds())
+		}
+	}()
 	if r.Tutup {
 		s.app.block(s.num)
 		s.say(r.Jawaban, func() { s.hangup("pembicaraan berbahaya, nomor diblokir sementara") })
@@ -1254,7 +1266,7 @@ func cobaSuara(cfg config, text string) int {
 	out, _ := filepath.Abs("coba-suara.mp3")
 	var err error
 	if cfg.TTS == "edge" && edgeEng != nil {
-		err = edgeEng.synth(ctx, cfg, text, out)
+		err = edgeEng.synth(ctx, cfg, text, out, 30*time.Second)
 	} else {
 		var b bytes.Buffer
 		for _, part := range splitForTTS(text, 180) {
