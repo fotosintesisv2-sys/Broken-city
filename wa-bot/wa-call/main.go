@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/store/sqlstore"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
@@ -766,6 +767,28 @@ func main() {
 	if err != nil {
 		fmt.Println("❌ baca sesi:", err)
 		os.Exit(1)
+	}
+
+	// Versi WhatsApp Web yang ditanam di library cepat basi → server nolak
+	// "Client outdated (405)". Ambil versi terbaru dulu (kayak bot.js), atau
+	// patok manual lewat CALL_WA_VERSION=2.3000.xxxxxxxxxx.
+	if v := envOr("CALL_WA_VERSION", ""); v != "" {
+		if ver, err := store.ParseVersion(v); err == nil {
+			store.SetWAVersion(ver)
+			fmt.Println("🌐 versi WA (CALL_WA_VERSION):", ver.String())
+		} else {
+			fmt.Println("⚠️ CALL_WA_VERSION gak valid:", err)
+		}
+	} else {
+		vctx, vcancel := context.WithTimeout(ctx, 20*time.Second)
+		ver, err := whatsmeow.GetLatestVersion(vctx, nil)
+		vcancel()
+		if err == nil {
+			store.SetWAVersion(*ver)
+			fmt.Println("🌐 versi WA:", ver.String())
+		} else {
+			fmt.Println("⚠️ gagal ambil versi WA terbaru, pakai bawaan:", err)
+		}
 	}
 
 	wa := whatsmeow.NewClient(device, waLog.Stdout("WA", envOr("CALL_LOG", "WARN"), false))

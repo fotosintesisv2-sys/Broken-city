@@ -61,6 +61,7 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_GREETING` | `Halo, ini asisten bot. Ada yang bisa aku bantu?` | Kalimat pembuka |
 | `CALL_MODEL` | sama dengan `GROQ_MODEL` | Model AI buat telepon |
 | `CALL_STT_MODEL` | `whisper-large-v3-turbo` | Model Groq buat ngubah suara jadi teks |
+| `CALL_WA_VERSION` | otomatis (versi terbaru) | Patok versi WhatsApp Web manual kalau muncul `Client outdated (405)`, mis. `2.3000.1057874394` |
 
 Abis ngubah `.env`: `pm2 restart wacall`.
 
