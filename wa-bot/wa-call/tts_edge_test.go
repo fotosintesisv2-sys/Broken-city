@@ -81,6 +81,8 @@ func TestEdgeHelperAndSpeakSource(t *testing.T) {
 	defer func() { edgeEng = old }()
 
 	cfg := config{TTS: "edge", TTSVoice: "id-ID-ArdiNeural", TTSRate: "+20%", TTSPitch: "-15Hz", TTSLang: "id", TTSWait: 5 * time.Second}
+	warmTTS(cfg) // pemanasan gak boleh ganggu permintaan berikutnya
+	warmTTS(cfg)
 	out := filepath.Join(t.TempDir(), "a.mp3")
 	if err := e.synth(context.Background(), cfg, `Yo "Budi", heh`, out, 5*time.Second); err != nil {
 		t.Fatal(err)

@@ -115,6 +115,10 @@ Abis ngubah `.env`: `pm2 restart wacall`.
 - Blokir disimpan di memori, jadi ke-reset kalau `wacall` di-restart.
 - Suara Edge dan Google TTS dua-duanya layanan gak resmi tanpa key. Kalau suara Edge tiba-tiba gagal
   (log: `⚠️ suara Edge gagal`), coba `pip install -U edge-tts` lalu `pm2 restart wacall`.
+- Biar suara cepet keluar, koneksi ke Microsoft dibuka duluan (pas telepon diangkat & pas kamu mulai
+  ngomong) lalu dipakai ulang. Log `🔊 Edge: ... (koneksi: dipakai ulang)` = jalur cepat;
+  `baru, disimpen` = harus nyambung dulu; `biasa, sekali pakai` = jalur lama edge-tts (jalur cepat lagi
+  gagal / versi edge-tts-nya beda). Pesan detailnya ada di `pm2 logs wacall --err`.
 - meowcaller bilang dukungan buat aplikasi WhatsApp yang gak pakai codec MLow masih dikerjain.
   Kalau HP penelepon pakai WhatsApp versi lama, mungkin teleponnya gak jalan.
 

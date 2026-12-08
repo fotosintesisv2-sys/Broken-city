@@ -556,6 +556,13 @@ func speakSource(ctx context.Context, cfg config, text string) (meowcaller.Audio
 	return googleSource(ctx, cfg, text)
 }
 
+// warmTTS: minta helper Edge nyiapin koneksi ke Microsoft duluan (gak nunggu).
+func warmTTS(cfg config) {
+	if cfg.TTS == "edge" && edgeEng != nil {
+		edgeEng.warm()
+	}
+}
+
 func edgeSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("teks kosong")
@@ -725,6 +732,9 @@ func (s *session) WriteFrame(frame []float32) error {
 			s.inSpeech, s.speechS, s.silS = true, n, 0
 			s.lastLoud = time.Now()
 			s.buf = append(s.buf[:0], s.preroll...)
+			if s.app != nil {
+				warmTTS(s.app.cfg) // siapin koneksi suara selagi orangnya ngomong
+			}
 		}
 		return nil
 	}
@@ -1205,6 +1215,7 @@ func (a *app) onIncoming(call *meowcaller.Call) {
 
 	call.Subscribe(s.player)
 	call.Receive(s)
+	warmTTS(a.cfg) // buka koneksi suara selagi telepon nyambung
 	call.OnReady(func() {
 		fmt.Printf("[call %s] tersambung (nama: %q)\n", who, s.name)
 		// Langsung dengerin; sapaan baru diucapin kalau penelepon diam

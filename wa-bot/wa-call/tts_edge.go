@@ -41,6 +41,7 @@ type edgeTTS struct {
 	restarting bool
 	fails      int
 	offUntil   time.Time
+	lastWarm   time.Time
 }
 
 type edgeProc struct {
@@ -59,6 +60,7 @@ type edgeReply struct {
 	Error   string `json:"error"`
 	MsFirst *int   `json:"ms_first"`
 	MsTotal int    `json:"ms_total"`
+	Mode    string `json:"mode"` // pakai-ulang / sambung / biasa
 }
 
 // start: jalanin helper dan tunggu sampai siap (dipanggil sekali pas program mulai).
@@ -278,7 +280,7 @@ func (e *edgeTTS) synthStream(ctx context.Context, cfg config, text, out string,
 				st.finish(errors.New(fin.Error))
 				return
 			}
-			fmt.Printf("🔊 Edge: suara pertama %.1f dtk, kelar %.1f dtk\n", float64(r.Ms)/1000, float64(fin.MsTotal)/1000)
+			fmt.Printf("🔊 Edge: suara pertama %.1f dtk, kelar %.1f dtk (koneksi: %s)\n", float64(r.Ms)/1000, float64(fin.MsTotal)/1000, modeName(fin.Mode))
 			st.finish(nil)
 		case <-p.dead:
 			st.finish(errors.New("helper edge-tts mati"))
@@ -288,6 +290,37 @@ func (e *edgeTTS) synthStream(ctx context.Context, cfg config, text, out string,
 		}
 	}()
 	return st, nil
+}
+
+func modeName(m string) string {
+	switch m {
+	case "pakai-ulang":
+		return "dipakai ulang"
+	case "sambung":
+		return "baru, disimpen"
+	case "biasa":
+		return "biasa, sekali pakai"
+	case "":
+		return "?"
+	}
+	return m
+}
+
+// warm: suruh helper buka koneksi ke Microsoft duluan. Gak nunggu apa-apa;
+// dibatasin sekali per 2 dtk biar gak nyepam helper tiap ada bunyi.
+func (e *edgeTTS) warm() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.proc == nil || time.Since(e.lastWarm) < 2*time.Second || time.Now().Before(e.offUntil) {
+		return
+	}
+	select {
+	case <-e.proc.dead:
+		return
+	default:
+	}
+	e.lastWarm = time.Now()
+	e.proc.in.Write([]byte("{\"cmd\":\"warm\"}\n")) // pipe kecil, gak nge-blok (helper selalu baca)
 }
 
 // usable: false kalau Edge lagi diistirahatin karena sering gagal.
