@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -58,7 +57,7 @@ import (
 type config struct {
 	GroqKey   string
 	ChatModel string
-	STTModel  string
+	STTModels []string // dipakai barengan, diambil yang paling yakin
 	STTPrompt string
 	Gaya      string
 	Allow     map[string]bool // kosong = semua boleh nelpon
@@ -77,12 +76,6 @@ type config struct {
 	Python    string
 	TZ        *time.Location
 	Reasoning string
-	// suara→teks pakai Gemini (stt_gemini.go)
-	STT            string // "gemini" atau "groq"
-	GeminiKey      string
-	GeminiSTTModel string
-	STTKata        []string
-	STTWait        time.Duration
 }
 
 // loadEnv baca file KEY=VALUE (format .env bot). Variabel yang sudah ada di
@@ -196,9 +189,9 @@ func loadConfig() config {
 	c := config{
 		GroqKey:   envOr("GROQ_KEY", ""),
 		ChatModel: envOr("CALL_MODEL", envOr("GROQ_MODEL", "openai/gpt-oss-120b")),
-		// turbo: dites ke rekaman telepon asli, large-v3 gak lebih bener (malah
-		// "jelik" di satu percobaan), sedangkan turbo lebih cepet.
-		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3-turbo"),
+		// Dua model barengan, diambil yang paling yakin (stt.go). Satu model aja
+		// (lebih hemat jatah Groq): CALL_STT_MODEL=whisper-large-v3-turbo
+		STTModels: splitModels(envOr("CALL_STT_MODEL", "whisper-large-v3,whisper-large-v3-turbo")),
 		STTPrompt: envKeep("CALL_STT_PROMPT", defaultSTTPrompt),
 		Gaya:      os.Getenv("CALL_GAYA"),
 		Allow:     map[string]bool{},
@@ -217,18 +210,7 @@ func loadConfig() config {
 		Python:    envOr("CALL_PYTHON", "python3"),
 		TZ:        loadTZ(),
 		Reasoning: envOr("CALL_REASONING", "low"),
-
-		GeminiKey:      envOr("GEMINI_API_KEY", ""),
-		GeminiSTTModel: envOr("CALL_GEMINI_STT_MODEL", "gemini-3.5-transcribe"),
-		STTKata:        splitKata(envKeep("CALL_STT_KATA", defaultSTTKata)),
-		STTWait:        envMillis("CALL_STT_TIMEOUT_MS", 4000),
 	}
-	// Ada GEMINI_API_KEY → dengerin pakai Gemini, kecuali CALL_STT=groq.
-	c.STT = "groq"
-	if c.GeminiKey != "" {
-		c.STT = "gemini"
-	}
-	c.STT = strings.ToLower(envOr("CALL_STT", c.STT))
 	for _, n := range strings.Split(envOr("CALL_ALLOW", ""), ",") {
 		if n = normNum(n); n != "" {
 			c.Allow[n] = true
@@ -333,37 +315,6 @@ func promptEcho(prompt, text string) bool {
 	return prompt != "" && len([]rune(t)) >= 25 && strings.Contains(strings.ToLower(prompt), strings.ToLower(t))
 }
 
-func transcribe(ctx context.Context, cfg config, pcm []float32) (string, error) {
-	var body bytes.Buffer
-	w := multipart.NewWriter(&body)
-	fw, _ := w.CreateFormFile("file", "suara.wav")
-	fw.Write(wavBytes(pcm))
-	w.WriteField("model", cfg.STTModel)
-	w.WriteField("language", "id")
-	w.WriteField("response_format", "json")
-	w.WriteField("temperature", "0")
-	if cfg.STTPrompt != "" {
-		w.WriteField("prompt", cfg.STTPrompt)
-	}
-	w.Close()
-	req, _ := http.NewRequestWithContext(ctx, "POST", groqBase+"/audio/transcriptions", &body)
-	req.Header.Set("Authorization", "Bearer "+cfg.GroqKey)
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := httpc.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", groqErr(resp)
-	}
-	var out struct{ Text string }
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out.Text), nil
-}
-
 // Whisper suka "ngarang" kalimat ini dari suara kosong / berisik.
 var whisperJunk = regexp.MustCompile(`(?i)^(terima kasih( (sudah|telah) menonton)?|thank you( for watching)?|subtitle[s]? by.*|\W*)[.!]?$`)
 
@@ -385,6 +336,7 @@ Kalau ada kata yang aneh atau gak ada artinya, JANGAN langsung minta ulang. Teba
 - "jelit", "jelik", "jilet" itu aslinya "jelek" (misal "U, jilet, jilet, jilet" = "uuu jelek jelek jelek" → bales: "Jelek? Ngaca dulu dong, hahaha").
 - "uy" atau "uh" di awal itu aslinya "woy".
 Minta ulang cuma kalau teksnya bener-bener gak bisa ditebak sama sekali.
+Kalau pesan penelepon diawali "[suara kurang jelas]", artinya mesin pendengarnya sendiri ragu: tebak maksudnya dari bunyi dan obrolan sebelumnya. Kalau tebakannya masuk akal, langsung tanggepin; kalau gak ada tebakan yang masuk akal, minta ulang singkat dan santai (mis. "Hah? Ngomong apa barusan?"). Jangan pernah ngulang tulisan "[suara kurang jelas]" di jawabanmu.
 
 Kamu juga penjaga keamanan. Tentukan "tutup":
 - true HANYA kalau penelepon mengancam, merencanakan, atau minta bantuan melakukan kekerasan nyata ke orang (misalnya penembakan, pembunuhan, bom, teror, menyakiti seseorang), atau mengancam dirimu/pemilik bot.
@@ -840,14 +792,15 @@ var startTurn = func(s *session, pcm []float32, sp *spec) { s.turn(pcm, sp) }
 
 // thought: hasil suara→teks + AI. Belum nyentuh history, jadi aman dibuang.
 type thought struct {
-	text   string
-	sttBy  string // "Gemini" / "Whisper"
-	sttDur time.Duration
-	reply  aiReply
-	aiDur  time.Duration
-	sttErr error
-	aiErr  error
-	junk   bool // teks kosong / halusinasi Whisper → gak usah dijawab
+	text    string
+	unclear bool   // kemungkinan salah dengar (lihat stt.go)
+	sttInfo string // buat log: model + tingkat yakin
+	sttDur  time.Duration
+	reply   aiReply
+	aiDur   time.Duration
+	sttErr  error
+	aiErr   error
+	junk    bool // teks kosong / halusinasi Whisper → gak usah dijawab
 }
 
 type spec struct {
@@ -870,21 +823,40 @@ func (s *session) startSpec(pcm []float32) *spec {
 	return sp
 }
 
+// userMsg: teks yang dikasih ke AI. Hasil dengar yang kurang yakin dikasih
+// tanda biar AI nebak maksudnya (atau minta ulang kalau gak ketebak).
+func (t thought) userMsg() string {
+	if t.unclear {
+		return unclearTag + t.text
+	}
+	return t.text
+}
+
 // think: suara→teks, terus tanya AI pakai history sekarang + omongan baru.
 func (s *session) think(ctx context.Context, pcm []float32) thought {
 	var t thought
 	t0 := time.Now()
-	t.text, t.sttBy, t.sttErr = hear(ctx, s.app.cfg, pcm, nameHints(s.name))
+	h, err := hear(ctx, s.app.cfg, pcm)
 	t.sttDur = time.Since(t0)
-	if t.sttErr != nil {
+	t.text, t.unclear, t.sttErr = h.text, h.unclear, err
+	if err != nil {
 		return t
 	}
-	if len([]rune(t.text)) < 2 || whisperJunk.MatchString(t.text) || promptEcho(s.app.cfg.STTPrompt, t.text) {
+	t.sttInfo = h.describe()
+	for _, o := range h.others {
+		if o.err != nil || o.text != h.text {
+			t.sttInfo += " | " + o.describe()
+			if o.err == nil {
+				t.sttInfo += ": " + o.text
+			}
+		}
+	}
+	if h.silent || len([]rune(t.text)) < 2 || whisperJunk.MatchString(t.text) || promptEcho(s.app.cfg.STTPrompt, t.text) {
 		t.junk = true
 		return t
 	}
 	s.mu.Lock()
-	hist := append(append([]chatMsg(nil), s.history...), chatMsg{Role: "user", Content: t.text})
+	hist := append(append([]chatMsg(nil), s.history...), chatMsg{Role: "user", Content: t.userMsg()})
 	s.mu.Unlock()
 	if len(hist) > 20 {
 		hist = hist[len(hist)-20:]
@@ -1074,13 +1046,17 @@ func (s *session) turn(pcm []float32, sp *spec) {
 		return
 	}
 	if t.junk {
-		fmt.Printf("[call %s] teks %q diabaikan (kosong / halusinasi Whisper)\n", s.who, t.text)
+		fmt.Printf("[call %s] teks %q diabaikan (kosong / hening / halusinasi Whisper; %s)\n", s.who, t.text, t.sttInfo)
 		s.listen()
 		return
 	}
-	fmt.Printf("[call %s] 🗣 (%s %.1f dtk) %s\n", s.who, t.sttBy, t.sttDur.Seconds(), t.text)
+	mark := ""
+	if t.unclear {
+		mark = "❓ "
+	}
+	fmt.Printf("[call %s] 🗣 (%.1f dtk) %s%s   [%s]\n", s.who, t.sttDur.Seconds(), mark, t.text, t.sttInfo)
 	s.mu.Lock()
-	s.history = append(s.history, chatMsg{Role: "user", Content: t.text})
+	s.history = append(s.history, chatMsg{Role: "user", Content: t.userMsg()})
 	s.mu.Unlock()
 	if t.aiErr != nil {
 		fmt.Printf("[call %s] AI (%s) gagal setelah %.1f dtk: %v\n", s.who, s.app.cfg.ChatModel, t.aiDur.Seconds(), t.aiErr)
@@ -1322,14 +1298,7 @@ func main() {
 	if used != "" {
 		fmt.Println("📄 pakai config:", used)
 	}
-	if cfg.STT == "gemini" && cfg.GeminiKey != "" {
-		fmt.Printf("🎙 suara→teks: Gemini %s (cadangan: Groq %s) | 🧠 AI: %s\n", cfg.GeminiSTTModel, cfg.STTModel, cfg.ChatModel)
-	} else {
-		if cfg.STT == "gemini" {
-			fmt.Println("⚠️ CALL_STT=gemini tapi GEMINI_API_KEY kosong → dengerin pakai Whisper Groq")
-		}
-		fmt.Printf("🎙 suara→teks: Groq %s | 🧠 AI: %s\n", cfg.STTModel, cfg.ChatModel)
-	}
+	fmt.Printf("🎙 suara→teks: Groq %s (diambil yang paling yakin) | 🧠 AI: %s\n", strings.Join(cfg.STTModels, " + "), cfg.ChatModel)
 	if *cobaD != "" {
 		os.Exit(cobaDengar(cfg, *cobaD))
 	}

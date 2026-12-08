@@ -179,7 +179,7 @@ func TestGroqSTTAndChat(t *testing.T) {
 	groqBase = srv.URL
 	defer func() { groqBase = old }()
 
-	cfg := config{GroqKey: "k", STTModel: "whisper-x", ChatModel: "m", STTPrompt: "Woy, bang!"}
+	cfg := config{GroqKey: "k", STTModels: []string{"whisper-x"}, ChatModel: "m", STTPrompt: "Woy, bang!"}
 	pcm := make([]float32, meowcaller.SampleRate) // 1 dtk
 	text, err := transcribe(context.Background(), cfg, pcm)
 	if err != nil || text != "halo bot" {
