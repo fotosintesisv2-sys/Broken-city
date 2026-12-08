@@ -483,6 +483,15 @@ func TestSpeculativeTurn(t *testing.T) {
 	feed(0.002, 1)
 	feed(0.3, 1)    // ngomong
 	feed(0.002, .5) // jeda 0,5 dtk → proses duluan #1 mulai
+	for i := 0; i < 100; i++ { // goroutine-nya butuh waktu buat mulai
+		mu.Lock()
+		n := len(calls)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	mu.Lock()
 	if len(calls) != 1 {
 		mu.Unlock()
