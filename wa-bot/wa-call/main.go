@@ -59,6 +59,7 @@ type config struct {
 	GroqKey   string
 	ChatModel string
 	STTModel  string
+	STTPrompt string
 	Allow     map[string]bool // kosong = semua boleh nelpon
 	BlockFor  time.Duration
 	MaxCall   time.Duration
@@ -174,6 +175,7 @@ func loadConfig() config {
 		GroqKey:   envOr("GROQ_KEY", ""),
 		ChatModel: envOr("CALL_MODEL", envOr("GROQ_MODEL", "openai/gpt-oss-120b")),
 		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3-turbo"),
+		STTPrompt: envOr("CALL_STT_PROMPT", defaultSTTPrompt),
 		Allow:     map[string]bool{},
 		BlockFor:  envMinutes("CALL_BLOCK_MIN", 60),
 		MaxCall:   envMinutes("CALL_MAX_MIN", 10),
@@ -275,6 +277,18 @@ func groqErr(resp *http.Response) error {
 	return fmt.Errorf("Groq HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
+// defaultSTTPrompt: contoh gaya ngomong buat Whisper (param "prompt", maks 224 token).
+// Cuma ngarahin gaya & ejaan, biar seruan gaul kayak "woy" gak jadi "uy"/"uh".
+// Kosongin lewat CALL_STT_PROMPT= kalau malah bikin salah.
+const defaultSTTPrompt = "Woy, bang! Halo, gimana nih? Gak tau sih, coba dong. Oke, makasih ya."
+
+// promptEcho: Whisper kadang "ngulang" isi prompt pas suaranya gak jelas.
+// Dianggap ulangan kalau teksnya potongan panjang (≥ 25 huruf) dari prompt.
+func promptEcho(prompt, text string) bool {
+	t := strings.TrimSpace(text)
+	return prompt != "" && len([]rune(t)) >= 25 && strings.Contains(strings.ToLower(prompt), strings.ToLower(t))
+}
+
 func transcribe(ctx context.Context, cfg config, pcm []float32) (string, error) {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
@@ -284,6 +298,9 @@ func transcribe(ctx context.Context, cfg config, pcm []float32) (string, error) 
 	w.WriteField("language", "id")
 	w.WriteField("response_format", "json")
 	w.WriteField("temperature", "0")
+	if cfg.STTPrompt != "" {
+		w.WriteField("prompt", cfg.STTPrompt)
+	}
 	w.Close()
 	req, _ := http.NewRequestWithContext(ctx, "POST", groqBase+"/audio/transcriptions", &body)
 	req.Header.Set("Authorization", "Bearer "+cfg.GroqKey)
@@ -804,7 +821,7 @@ func (s *session) turn(pcm []float32) {
 		s.say("Maaf, aku lagi gak bisa dengar dengan jelas. Coba ulangi ya.", s.listen)
 		return
 	}
-	if len([]rune(text)) < 2 || whisperJunk.MatchString(text) {
+	if len([]rune(text)) < 2 || whisperJunk.MatchString(text) || promptEcho(s.app.cfg.STTPrompt, text) {
 		fmt.Printf("[call %s] teks %q diabaikan (kosong / halusinasi Whisper)\n", s.who, text)
 		s.listen()
 		return

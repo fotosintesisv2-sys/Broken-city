@@ -77,7 +77,8 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_TZ` | `TZ` sistem, kalau kosong `Asia/Jakarta` (WIB) | Zona waktu buat jawab "jam berapa sekarang". WITA: `Asia/Makassar`, WIT: `Asia/Jayapura` |
 | `CALL_LOG` | `warn` | Isi `debug` buat log detail koneksi & audio telepon (buat lapor bug) |
 | `CALL_MODEL` | sama dengan `GROQ_MODEL` | Model AI buat telepon. Mau lebih cepet: `openai/gpt-oss-20b` |
-| `CALL_STT_MODEL` | `whisper-large-v3-turbo` | Model Groq buat ngubah suara jadi teks |
+| `CALL_STT_MODEL` | `whisper-large-v3-turbo` | Model Groq buat ngubah suara jadi teks. Lebih akurat (dikit lebih lambat): `whisper-large-v3` |
+| `CALL_STT_PROMPT` | contoh kalimat gaul (`Woy, bang! ...`) | Contoh gaya ngomong buat Whisper biar seruan kayak "woy" kebaca bener. Isi `CALL_STT_PROMPT=` (kosong) buat matiin |
 | `CALL_WA_VERSION` | otomatis (versi terbaru) | Patok versi WhatsApp Web manual kalau muncul `Client outdated (405)`, mis. `2.3000.1057874394` |
 
 Abis ngubah `.env`: `pm2 restart wacall`.

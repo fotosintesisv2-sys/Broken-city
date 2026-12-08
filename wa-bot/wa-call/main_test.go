@@ -142,7 +142,7 @@ func TestNormNum(t *testing.T) {
 
 // Server palsu ala Groq: cek format request STT & chat + parsing jawabannya.
 func TestGroqSTTAndChat(t *testing.T) {
-	var gotModel, gotLang string
+	var gotModel, gotLang, gotPrompt string
 	var gotWav int
 	reply := `<think>mikir</think>{"tutup": true, "jawaban": "Teleponnya aku tutup."}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +154,7 @@ func TestGroqSTTAndChat(t *testing.T) {
 		case "/audio/transcriptions":
 			r.ParseMultipartForm(10 << 20)
 			gotModel, gotLang = r.FormValue("model"), r.FormValue("language")
+			gotPrompt = r.FormValue("prompt")
 			f, _, _ := r.FormFile("file")
 			b, _ := io.ReadAll(f)
 			gotWav = len(b)
@@ -176,13 +177,13 @@ func TestGroqSTTAndChat(t *testing.T) {
 	groqBase = srv.URL
 	defer func() { groqBase = old }()
 
-	cfg := config{GroqKey: "k", STTModel: "whisper-x", ChatModel: "m"}
+	cfg := config{GroqKey: "k", STTModel: "whisper-x", ChatModel: "m", STTPrompt: "Woy, bang!"}
 	pcm := make([]float32, meowcaller.SampleRate) // 1 dtk
 	text, err := transcribe(context.Background(), cfg, pcm)
 	if err != nil || text != "halo bot" {
 		t.Fatalf("transcribe = %q, %v", text, err)
 	}
-	if gotModel != "whisper-x" || gotLang != "id" || gotWav != 44+meowcaller.SampleRate*2 {
+	if gotModel != "whisper-x" || gotLang != "id" || gotPrompt != "Woy, bang!" || gotWav != 44+meowcaller.SampleRate*2 {
 		t.Fatalf("request STT salah: model=%s lang=%s wav=%d", gotModel, gotLang, gotWav)
 	}
 	r, err := chat(context.Background(), cfg, "", []chatMsg{{Role: "user", Content: "halo bot"}})
@@ -419,5 +420,23 @@ func TestGreetRetriesAfterBlip(t *testing.T) {
 	s.mu.Unlock()
 	if !strings.Contains(s.systemExtra(), "jangan buka jawaban pakai") {
 		t.Fatal("abis nyapa, AI harus dilarang halo lagi")
+	}
+}
+
+func TestPromptEcho(t *testing.T) {
+	p := defaultSTTPrompt
+	for text, want := range map[string]bool{
+		p:                              true,
+		"Woy, bang! Halo, gimana nih?": true,
+		"Oke, makasih ya.":             false, // omongan wajar, jangan dibuang
+		"Woy":                          false,
+		"jam berapa sekarang":          false,
+	} {
+		if got := promptEcho(p, text); got != want {
+			t.Errorf("promptEcho(%q) = %v, want %v", text, got, want)
+		}
+	}
+	if promptEcho("", "apa aja yang panjangnya lebih dari dua lima") {
+		t.Error("prompt kosong gak boleh nyaring apa-apa")
 	}
 }
