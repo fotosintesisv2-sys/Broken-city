@@ -534,15 +534,37 @@ async function dlTikTok(url) {
     return { type: 'video', path: p, title: data.title || '' };
 }
 
+// Video → mp3: -map 0:a:0 = jalur audio PERTAMA aja (sebagian video TikTok punya
+// 2 jalur audio; "-map a" bikin ffmpeg gagal nulis mp3). -ac 2 -ar 44100 = format
+// output dipatok: video TikTok ada yang channel layout-nya ganti di tengah file
+// (stereo ↔ "unknown"), dan tanpa dipatok ffmpeg gagal "Not yet implemented in
+// FFmpeg" pas filter audio-nya mau nyesuain ulang.
 async function dlTikTokAudio(url) {
     const r    = await axios.get(`https://tikwm.com/api/?url=${encodeURIComponent(url)}`, { timeout: 20000 });
     const data = r.data?.data;
     if (!data) throw new Error('Gagal fetch TikTok');
     const inp = tmp('mp4'); const out = tmp('mp3');
-    const v   = await axios.get(data.play, { responseType: 'arraybuffer', timeout: 60000 });
-    fs.writeFileSync(inp, v.data);
-    await cmd(`ffmpeg -i "${inp}" -q:a 0 -map a "${out}" -y`);
-    clean(inp); return out;
+    // Audio diambil dari video (sama persis yang kedengeran di video).
+    // Opsi ffmpeg: lihat komentar di atas fungsi ini.
+    try {
+        const v = await axios.get(data.play, { responseType: 'arraybuffer', timeout: 60000 });
+        fs.writeFileSync(inp, v.data);
+        await cmd(`ffmpeg -i "${inp}" -map 0:a:0 -ac 2 -ar 44100 -q:a 0 "${out}" -y`);
+        if (fs.statSync(out).size > 1000) return out;
+        throw new Error('hasil mp3 kosong');
+    } catch (e) {
+        clean(out);
+        // Cadangan: file sound aslinya dari TikTok (mp3).
+        const music = data.music || data.music_info?.play;
+        if (!music) throw new Error(ffErr(e));
+        console.warn(`[tt-audio] ambil dari video gagal (${ffErr(e)}), pakai sound asli`);
+        const m = await axios.get(music, { responseType: 'arraybuffer', timeout: 60000 });
+        if (!m.data?.byteLength) throw new Error(ffErr(e));
+        fs.writeFileSync(out, m.data);
+        return out;
+    } finally {
+        clean(inp);
+    }
 }
 
 // Auto-update yt-dlp saat bot start — YouTube sering update anti-bot,
@@ -780,7 +802,7 @@ async function dlYTAudio(url) {
     const vidTmp = tmp('mp4');
     try {
         await cmd(`yt-dlp ${getYtdlpBase(false)} --extractor-args "youtube:player_client=android_vr" -f "best[ext=mp4]/best" -o "${vidTmp}" ${shQ(url)}`);
-        await cmd(`ffmpeg -i "${vidTmp}" -q:a 0 -map a "${out}" -y`);
+        await cmd(`ffmpeg -i "${vidTmp}" -map 0:a:0 -ac 2 -ar 44100 -q:a 0 "${out}" -y`);
         if (fs.existsSync(out) && fs.statSync(out).size > 1000) { clean(vidTmp); return out; }
     } catch (e2) {
         lastErr = e2;
@@ -1295,7 +1317,7 @@ async function dlAudioAnyMethod(url) {
     const { path: vidPath } = await dlYT(url, 'high');
     const out = tmp('mp3');
     try {
-        await cmd(`ffmpeg -i "${vidPath}" -q:a 0 -map a "${out}" -y`);
+        await cmd(`ffmpeg -i "${vidPath}" -map 0:a:0 -ac 2 -ar 44100 -q:a 0 "${out}" -y`);
         if (!fs.existsSync(out) || fs.statSync(out).size < 1000) {
             throw new Error('Extract audio dari video gagal (file kosong).');
         }
@@ -4513,7 +4535,7 @@ async function startBot() {
                             for (const p of r.paths) await kirimGambar(p);
                         } else { await kirimVideo(r.path, `✅ TikTok\n${r.title}`); }
                     }
-                } catch (e) { await balas(`⚠️ Gagal: ${e.message}`); }
+                } catch (e) { await balas(`⚠️ Gagal: ${ffErr(e)}`); }
             };
 
             const getVideoBuffer   = async () => {
@@ -5574,7 +5596,7 @@ async function startBot() {
                     buf: vbuf,
                     outExt: 'mp3',
                     busyMsg: '🎵 Konversi ke MP3...',
-                    ffmpegCmd: (inp, out) => `ffmpeg -i "${inp}" -q:a 0 -map a "${out}" -y`,
+                    ffmpegCmd: (inp, out) => `ffmpeg -i "${inp}" -map 0:a:0 -ac 2 -ar 44100 -q:a 0 "${out}" -y`,
                     send: (out) => kirimAudio(out),
                 });
                 return;
