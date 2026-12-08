@@ -184,7 +184,9 @@ func loadConfig() config {
 	c := config{
 		GroqKey:   envOr("GROQ_KEY", ""),
 		ChatModel: envOr("CALL_MODEL", envOr("GROQ_MODEL", "openai/gpt-oss-120b")),
-		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3-turbo"),
+		// large-v3 (bukan turbo): di telepon, turbo salah denger "jelek" jadi "jilet".
+		// Groq nyebut large-v3 buat yang butuh akurat; lebih lambatnya ketutup proses duluan.
+		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3"),
 		STTPrompt: envKeep("CALL_STT_PROMPT", defaultSTTPrompt),
 		Gaya:      os.Getenv("CALL_GAYA"),
 		Allow:     map[string]bool{},
@@ -1187,6 +1189,7 @@ func main() {
 	if used != "" {
 		fmt.Println("📄 pakai config:", used)
 	}
+	fmt.Printf("🎙 suara→teks: %s | 🧠 AI: %s\n", cfg.STTModel, cfg.ChatModel)
 	fmt.Printf("🕒 zona waktu %s, sekarang %s (salah? isi CALL_TZ di .env)\n", cfg.TZ, waktuID(time.Now().In(cfg.TZ)))
 	if cfg.SaveDir != "" {
 		os.MkdirAll(cfg.SaveDir, 0o700)
