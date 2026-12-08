@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,7 +31,7 @@ func frame(amp float64, hz float64, start int) []float32 {
 func TestVADOneUtterance(t *testing.T) {
 	got := make(chan []float32, 4)
 	old := startTurn
-	startTurn = func(s *session, pcm []float32) { got <- pcm }
+	startTurn = func(s *session, pcm []float32, sp *spec) { got <- pcm }
 	defer func() { startTurn = old }()
 
 	s := &session{}
@@ -66,7 +68,7 @@ func TestVADOneUtterance(t *testing.T) {
 func TestVADIgnoresBlip(t *testing.T) {
 	got := make(chan []float32, 1)
 	old := startTurn
-	startTurn = func(s *session, pcm []float32) { got <- pcm }
+	startTurn = func(s *session, pcm []float32, sp *spec) { got <- pcm }
 	defer func() { startTurn = old }()
 	s := &session{}
 	for i := 0; i < 10; i++ {
@@ -278,7 +280,7 @@ func TestNameClean(t *testing.T) {
 func TestVADVariableFramesNoisyLine(t *testing.T) {
 	got := make(chan []float32, 4)
 	old := startTurn
-	startTurn = func(s *session, pcm []float32) { got <- pcm }
+	startTurn = func(s *session, pcm []float32, sp *spec) { got <- pcm }
 	defer func() { startTurn = old }()
 
 	s := &session{}
@@ -438,5 +440,110 @@ func TestPromptEcho(t *testing.T) {
 	}
 	if promptEcho("", "apa aja yang panjangnya lebih dari dua lima") {
 		t.Error("prompt kosong gak boleh nyaring apa-apa")
+	}
+}
+
+// Proses duluan: diam 400 ms → STT+AI mulai; lanjut ngomong → dibatalin;
+// diam 800 ms → hasil proses terakhir (yang dengerin SEMUA omongan) yang dipakai.
+func TestSpeculativeTurn(t *testing.T) {
+	type call struct {
+		ctx context.Context
+		n   int
+	}
+	var mu sync.Mutex
+	var calls []call
+	oldThink, oldTurn := thinkFn, startTurn
+	defer func() { thinkFn, startTurn = oldThink, oldTurn }()
+	thinkFn = func(s *session, ctx context.Context, pcm []float32) thought {
+		mu.Lock()
+		calls = append(calls, call{ctx, len(pcm)})
+		mu.Unlock()
+		<-time.After(20 * time.Millisecond)
+		return thought{text: fmt.Sprintf("n=%d", len(pcm))}
+	}
+	got := make(chan *spec, 2)
+	gotPCM := make(chan int, 2)
+	startTurn = func(s *session, pcm []float32, sp *spec) { gotPCM <- len(pcm); got <- sp }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{app: &app{}, ctx: ctx}
+	pos := 0
+	feed := func(amp, dur float64) {
+		end := pos + int(dur*meowcaller.SampleRate)
+		for pos < end {
+			f := make([]float32, 960)
+			for i := range f {
+				f[i] = float32(amp * math.Sin(2*math.Pi*220*float64(pos+i)/meowcaller.SampleRate))
+			}
+			s.WriteFrame(f)
+			pos += 960
+		}
+	}
+	feed(0.002, 1)
+	feed(0.3, 1)    // ngomong
+	feed(0.002, .5) // jeda 0,5 dtk → proses duluan #1 mulai
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("abis diam 0,5 dtk harusnya proses duluan mulai, calls=%d", len(calls))
+	}
+	first := calls[0]
+	mu.Unlock()
+	feed(0.3, .6)  // lanjut ngomong → #1 harus dibatalin
+	feed(0.002, 1) // beneran selesai
+	select {
+	case sp := <-got:
+		n := <-gotPCM
+		if first.ctx.Err() == nil {
+			t.Fatal("proses duluan #1 harusnya dibatalin pas penelepon lanjut ngomong")
+		}
+		if sp == nil {
+			t.Fatal("giliran akhir harusnya bawa hasil proses duluan #2")
+		}
+		<-sp.done
+		mu.Lock()
+		last := calls[len(calls)-1]
+		mu.Unlock()
+		if len(calls) != 2 || sp.res.text != fmt.Sprintf("n=%d", last.n) || last.n <= first.n {
+			t.Fatalf("calls=%d res=%q last=%d first=%d", len(calls), sp.res.text, last.n, first.n)
+		}
+		// audio yang diproses = semua omongan, cuma kurang ekor hening (≤ 0,8 dtk)
+		if n-last.n > endSilSamp {
+			t.Fatalf("proses duluan ketinggalan audio: full=%d spec=%d", n, last.n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("giliran gak kepicu")
+	}
+}
+
+func TestEnvKeepAndGaya(t *testing.T) {
+	t.Setenv("CALL_STT_PROMPT", "")
+	if c := loadConfig(); c.STTPrompt != "" {
+		t.Fatalf("CALL_STT_PROMPT= (kosong) harusnya matiin prompt, dapet %q", c.STTPrompt)
+	}
+	os.Unsetenv("CALL_STT_PROMPT")
+	if c := loadConfig(); c.STTPrompt != defaultSTTPrompt {
+		t.Fatalf("default prompt gak kepakai: %q", c.STTPrompt)
+	}
+	var sys string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Messages []chatMsg }
+		json.NewDecoder(r.Body).Decode(&b)
+		sys = b.Messages[0].Content
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": `{"tutup":false,"jawaban":"hahaha"}`}}}})
+	}))
+	defer srv.Close()
+	old := groqBase
+	groqBase = srv.URL
+	defer func() { groqBase = old }()
+	h := []chatMsg{{Role: "user", Content: "x"}}
+	chat(context.Background(), config{}, "", h)
+	if !strings.Contains(sys, "sarkas") || strings.Contains(sys, "{gaya}") {
+		t.Fatalf("gaya default gak masuk: %s", sys)
+	}
+	chat(context.Background(), config{Gaya: "Gayamu: kalem dan formal."}, "", h)
+	if !strings.Contains(sys, "kalem dan formal") || strings.Contains(sys, "sarkas") {
+		t.Fatalf("CALL_GAYA gak kepakai: %s", sys)
 	}
 }

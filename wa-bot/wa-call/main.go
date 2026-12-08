@@ -60,6 +60,7 @@ type config struct {
 	ChatModel string
 	STTModel  string
 	STTPrompt string
+	Gaya      string
 	Allow     map[string]bool // kosong = semua boleh nelpon
 	BlockFor  time.Duration
 	MaxCall   time.Duration
@@ -109,6 +110,15 @@ func loadEnv(paths ...string) string {
 func envOr(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
+	}
+	return def
+}
+
+// envKeep: kayak envOr, tapi kalau variabelnya ADA walau kosong (CALL_X=),
+// nilai kosong itu yang dipakai (buat matiin fitur).
+func envKeep(k, def string) string {
+	if v, ok := os.LookupEnv(k); ok {
+		return strings.TrimSpace(v)
 	}
 	return def
 }
@@ -175,7 +185,8 @@ func loadConfig() config {
 		GroqKey:   envOr("GROQ_KEY", ""),
 		ChatModel: envOr("CALL_MODEL", envOr("GROQ_MODEL", "openai/gpt-oss-120b")),
 		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3-turbo"),
-		STTPrompt: envOr("CALL_STT_PROMPT", defaultSTTPrompt),
+		STTPrompt: envKeep("CALL_STT_PROMPT", defaultSTTPrompt),
+		Gaya:      os.Getenv("CALL_GAYA"),
 		Allow:     map[string]bool{},
 		BlockFor:  envMinutes("CALL_BLOCK_MIN", 60),
 		MaxCall:   envMinutes("CALL_MAX_MIN", 10),
@@ -323,7 +334,14 @@ func transcribe(ctx context.Context, cfg config, pcm []float32) (string, error) 
 // Whisper suka "ngarang" kalimat ini dari suara kosong / berisik.
 var whisperJunk = regexp.MustCompile(`(?i)^(terima kasih( (sudah|telah) menonton)?|thank you( for watching)?|subtitle[s]? by.*|\W*)[.!]?$`)
 
-const systemPrompt = `Kamu asisten yang lagi NGOBROL LEWAT TELEPON WhatsApp, pakai bahasa Indonesia santai yang sopan.
+// defaultGaya: kepribadian bot di telepon. Bisa diganti lewat CALL_GAYA di .env.
+const defaultGaya = `Gayamu: anak gaul yang santai, kocak, dan suka nyeletuk sarkas kayak temen tongkrongan. Ikutin cara ngomong penelepon (gue/lu atau aku/kamu).
+- Kalau penelepon ngejek, ngatain, atau nge-roast kamu: jangan baper, bales balik pakai sarkas gaul yang lucu sambil ketawa. Tulis ketawanya "hahaha" atau "hehe" (JANGAN "wkwk", kebacanya aneh di suara). Boleh nyindir balik, tapi jangan nyerang agama, suku, ras, fisik, keluarga, dan jangan pakai kata jorok.
+- Pertanyaan serius tetap dijawab bener dan jelas, boleh diselipin bercanda dikit.`
+
+const systemPrompt = `Kamu asisten yang lagi NGOBROL LEWAT TELEPON WhatsApp, pakai bahasa Indonesia.
+{gaya}
+
 Jawabanmu akan diubah jadi suara, jadi:
 - jawab singkat, 1 sampai 3 kalimat, kayak orang ngomong di telepon;
 - tanpa emoji, tanpa markdown, tanpa daftar bernomor, tanpa link;
@@ -331,7 +349,7 @@ Jawabanmu akan diubah jadi suara, jadi:
 
 Kamu juga penjaga keamanan. Tentukan "tutup":
 - true HANYA kalau penelepon mengancam, merencanakan, atau minta bantuan melakukan kekerasan nyata ke orang (misalnya penembakan, pembunuhan, bom, teror, menyakiti seseorang), atau mengancam dirimu/pemilik bot.
-- false untuk hal lain, TERMASUK membahas berita, sejarah, film, game, atau pengalaman tentang kekerasan tanpa niat melakukan.
+- false untuk hal lain, TERMASUK membahas berita, sejarah, film, game, atau pengalaman tentang kekerasan tanpa niat melakukan, dan TERMASUK ejekan, kata kasar, atau roasting ke kamu (itu dibales bercanda, bukan ditutup).
 Kalau "tutup" true, isi "jawaban" dengan satu kalimat penutup yang tegas dan singkat (bilang teleponnya ditutup).
 
 Balas HANYA dengan JSON ini, tanpa teks lain:
@@ -350,7 +368,11 @@ type aiReply struct {
 var thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
 func chat(ctx context.Context, cfg config, extra string, history []chatMsg) (aiReply, error) {
-	sys := systemPrompt
+	gaya := cfg.Gaya
+	if gaya == "" {
+		gaya = defaultGaya
+	}
+	sys := strings.Replace(systemPrompt, "{gaya}", gaya, 1)
 	if extra != "" {
 		sys += "\n\n" + extra
 	}
@@ -544,6 +566,7 @@ const (
 	sr           = meowcaller.SampleRate
 	preRollSamp  = sr * 3 / 10 // 300 ms sebelum mulai ngomong ikut disimpan
 	endSilSamp   = sr * 8 / 10 // 800 ms hening = giliran selesai
+	specSilSamp  = sr * 4 / 10 // 400 ms hening = mulai proses duluan (dibatalin kalau lanjut ngomong)
 	minSpeechSmp = sr * 3 / 10 // < 300 ms suara = dianggap bunyi doang
 	maxUtterSamp = sr * 15     // maks 15 dtk sekali ngomong
 	thrMin       = 0.006       // ambang minimal (RMS)
@@ -574,6 +597,7 @@ type session struct {
 	silS     int // sampel hening berturut-turut
 	buf      []float32
 	preroll  []float32
+	spec     *spec // proses duluan (STT+AI) yang lagi jalan, kalau ada
 	maxTimer *time.Timer
 
 	// statistik buat log diagnosa
@@ -638,18 +662,34 @@ func (s *session) WriteFrame(frame []float32) error {
 	if loud {
 		s.speechS += n
 		s.silS = 0
+		if s.spec != nil { // ternyata masih ngomong: proses duluan dibuang
+			s.spec.cancel()
+			s.spec = nil
+		}
 	} else {
 		s.silS += n
 	}
-	if s.silS >= endSilSamp || len(s.buf) >= maxUtterSamp {
+	end := s.silS >= endSilSamp || len(s.buf) >= maxUtterSamp
+	if !end && s.spec == nil && s.silS >= specSilSamp && s.speechS >= minSpeechSmp && s.ctx != nil {
+		// Udah diam 400 ms: mulai suara→teks & AI sekarang, sambil tetap nunggu
+		// sampai 800 ms buat mastiin dia beneran selesai. Hasilnya cuma dipakai
+		// kalau dia gak lanjut ngomong, jadi gak ada omongan yang kepotong.
+		s.spec = s.startSpec(append([]float32(nil), s.buf...))
+	}
+	if end {
 		s.inSpeech = false
 		s.preroll = s.preroll[:0]
+		sp := s.spec
+		s.spec = nil
 		if s.speechS >= minSpeechSmp {
 			pcm := append([]float32(nil), s.buf...)
 			s.busy = true
 			s.greeted = true // penelepon udah ngomong duluan → gak usah sapaan pembuka
-			go startTurn(s, pcm)
+			go startTurn(s, pcm, sp)
 		} else {
+			if sp != nil {
+				sp.cancel()
+			}
 			fmt.Printf("[call %s] bunyi pendek %.2fs diabaikan\n", s.who, float64(s.speechS)/sr)
 		}
 	}
@@ -659,7 +699,66 @@ func (s *session) WriteFrame(frame []float32) error {
 func (s *session) Close() error { return nil }
 
 // startTurn dipanggil tiap penelepon selesai ngomong (bisa diganti di tes).
-var startTurn = func(s *session, pcm []float32) { s.turn(pcm) }
+// sp = proses duluan yang udah jalan (boleh nil).
+var startTurn = func(s *session, pcm []float32, sp *spec) { s.turn(pcm, sp) }
+
+// thought: hasil suara→teks + AI. Belum nyentuh history, jadi aman dibuang.
+type thought struct {
+	text   string
+	sttDur time.Duration
+	reply  aiReply
+	aiDur  time.Duration
+	sttErr error
+	aiErr  error
+	junk   bool // teks kosong / halusinasi Whisper → gak usah dijawab
+}
+
+type spec struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	started time.Time
+	res     thought
+}
+
+// thinkFn bisa diganti di tes.
+var thinkFn = func(s *session, ctx context.Context, pcm []float32) thought { return s.think(ctx, pcm) }
+
+func (s *session) startSpec(pcm []float32) *spec {
+	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+	sp := &spec{cancel: cancel, done: make(chan struct{}), started: time.Now()}
+	go func() {
+		defer close(sp.done)
+		sp.res = thinkFn(s, ctx, pcm)
+	}()
+	return sp
+}
+
+// think: suara→teks, terus tanya AI pakai history sekarang + omongan baru.
+func (s *session) think(ctx context.Context, pcm []float32) thought {
+	var t thought
+	t0 := time.Now()
+	t.text, t.sttErr = transcribe(ctx, s.app.cfg, pcm)
+	t.sttDur = time.Since(t0)
+	if t.sttErr != nil {
+		return t
+	}
+	if len([]rune(t.text)) < 2 || whisperJunk.MatchString(t.text) || promptEcho(s.app.cfg.STTPrompt, t.text) {
+		t.junk = true
+		return t
+	}
+	s.mu.Lock()
+	hist := append(append([]chatMsg(nil), s.history...), chatMsg{Role: "user", Content: t.text})
+	s.mu.Unlock()
+	if len(hist) > 20 {
+		hist = hist[len(hist)-20:]
+	}
+	t1 := time.Now()
+	actx, acancel := context.WithTimeout(ctx, 25*time.Second)
+	t.reply, t.aiErr = chat(actx, s.app.cfg, s.systemExtra(), hist)
+	acancel()
+	t.aiDur = time.Since(t1)
+	return t
+}
 
 // statLoop: tiap 5 dtk tulis level suara yang masuk ke log — buat ngecek
 // "bot gak denger" itu karena suaranya gak nyampe, kepelanan, atau lagi sibuk.
@@ -803,52 +902,62 @@ func (s *session) systemExtra() string {
 	return x + "Nama penelepon: " + s.name + ". Sesekali panggil pakai namanya biar akrab (jangan tiap kalimat)."
 }
 
-func (s *session) turn(pcm []float32) {
-	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
-	defer cancel()
+func (s *session) turn(pcm []float32, sp *spec) {
 	sec := float64(len(pcm)) / sr
-	fmt.Printf("[call %s] 🎙 nangkep omongan %.1f dtk, diubah jadi teks...\n", s.who, sec)
+	fmt.Printf("[call %s] 🎙 nangkep omongan %.1f dtk\n", s.who, sec)
 	if s.app.cfg.SaveDir != "" {
 		p := filepath.Join(s.app.cfg.SaveDir, fmt.Sprintf("%s_%d.wav", time.Now().Format("20060102-150405"), len(pcm)))
 		if err := os.WriteFile(p, wavBytes(pcm), 0o600); err == nil {
 			fmt.Printf("[call %s] 💾 rekaman: %s\n", s.who, p)
 		}
 	}
-	tSTT := time.Now()
-	text, err := transcribe(ctx, s.app.cfg, pcm)
-	if err != nil {
-		fmt.Printf("[call %s] STT gagal: %v\n", s.who, err)
+	var t thought
+	if sp != nil {
+		head := time.Since(sp.started)
+		select {
+		case <-sp.done:
+		case <-s.ctx.Done():
+			sp.cancel()
+			return
+		}
+		sp.cancel()
+		t = sp.res
+		fmt.Printf("[call %s] ⚡ udah diproses duluan %.1f dtk sebelum kamu selesai ngomong\n", s.who, head.Seconds())
+	} else {
+		ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+		t = thinkFn(s, ctx, pcm)
+		cancel()
+	}
+	if s.ctx.Err() != nil {
+		return
+	}
+
+	if t.sttErr != nil {
+		fmt.Printf("[call %s] STT gagal: %v\n", s.who, t.sttErr)
 		s.say("Maaf, aku lagi gak bisa dengar dengan jelas. Coba ulangi ya.", s.listen)
 		return
 	}
-	if len([]rune(text)) < 2 || whisperJunk.MatchString(text) || promptEcho(s.app.cfg.STTPrompt, text) {
-		fmt.Printf("[call %s] teks %q diabaikan (kosong / halusinasi Whisper)\n", s.who, text)
+	if t.junk {
+		fmt.Printf("[call %s] teks %q diabaikan (kosong / halusinasi Whisper)\n", s.who, t.text)
 		s.listen()
 		return
 	}
-	fmt.Printf("[call %s] 🗣 (%.1f dtk) %s\n", s.who, time.Since(tSTT).Seconds(), text)
-
+	fmt.Printf("[call %s] 🗣 (%.1f dtk) %s\n", s.who, t.sttDur.Seconds(), t.text)
 	s.mu.Lock()
-	s.history = append(s.history, chatMsg{Role: "user", Content: text})
-	if len(s.history) > 20 {
-		s.history = s.history[len(s.history)-20:]
-	}
-	hist := append([]chatMsg(nil), s.history...)
+	s.history = append(s.history, chatMsg{Role: "user", Content: t.text})
 	s.mu.Unlock()
-
-	fmt.Printf("[call %s] 🧠 nanya AI (%s)...\n", s.who, s.app.cfg.ChatModel)
-	t0 := time.Now()
-	actx, acancel := context.WithTimeout(ctx, 25*time.Second)
-	r, err := chat(actx, s.app.cfg, s.systemExtra(), hist)
-	acancel()
-	if err != nil {
-		fmt.Printf("[call %s] AI gagal setelah %.1f dtk: %v\n", s.who, time.Since(t0).Seconds(), err)
+	if t.aiErr != nil {
+		fmt.Printf("[call %s] AI (%s) gagal setelah %.1f dtk: %v\n", s.who, s.app.cfg.ChatModel, t.aiDur.Seconds(), t.aiErr)
 		s.say("Maaf, otakku lagi error sebentar. Coba tanya lagi ya.", s.listen)
 		return
 	}
-	fmt.Printf("[call %s] 🤖 (%.1f dtk) %s%s\n", s.who, time.Since(t0).Seconds(), r.Jawaban, map[bool]string{true: "  [TUTUP]", false: ""}[r.Tutup])
+	r := t.reply
+	fmt.Printf("[call %s] 🤖 (%.1f dtk) %s%s\n", s.who, t.aiDur.Seconds(), r.Jawaban, map[bool]string{true: "  [TUTUP]", false: ""}[r.Tutup])
 	s.mu.Lock()
 	s.history = append(s.history, chatMsg{Role: "assistant", Content: r.Jawaban})
+	if len(s.history) > 20 {
+		s.history = s.history[len(s.history)-20:]
+	}
 	s.saidHi = true
 	s.mu.Unlock()
 

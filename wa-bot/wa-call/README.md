@@ -73,6 +73,7 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_GREETING` | `Halo {nama}, ada yang bisa aku bantu?` | Kalimat pembuka. `{nama}` diganti nama penelepon (nama kontak di HP bot, kalau gak ada pakai nama profil WA-nya). Kalau namanya gak ketemu, `{nama}` dibuang: jadi `Halo, ada yang bisa aku bantu?` |
 | `CALL_GREET_DELAY_MS` | `2000` | Abis diangkat, bot diam dulu segini (milidetik). Kalau penelepon ngomong duluan, langsung dijawab tanpa sapaan. Kalau tetap diam, baru bot nyapa |
 | `CALL_REKAM_DIR` | kosong (mati) | Folder buat nyimpen tiap omongan yang ditangkap bot (`.wav`). Buat ngecek bot dengernya kayak gimana. Ingat hapus lagi, isinya suara orang |
+| `CALL_GAYA` | gaul, kocak, sarkas (dibales sambil ketawa kalau diejek) | Kepribadian bot di telepon, tulis dalam satu baris. Mis. `CALL_GAYA=Gayamu: sopan, kalem, formal.` |
 | `CALL_REASONING` | `low` | Cuma buat model `gpt-oss`: seberapa banyak AI "mikir" dulu (`low`/`medium`/`high`). Makin tinggi makin pinter tapi makin lama jawab |
 | `CALL_TZ` | `TZ` sistem, kalau kosong `Asia/Jakarta` (WIB) | Zona waktu buat jawab "jam berapa sekarang". WITA: `Asia/Makassar`, WIT: `Asia/Jayapura` |
 | `CALL_LOG` | `warn` | Isi `debug` buat log detail koneksi & audio telepon (buat lapor bug) |
@@ -88,7 +89,10 @@ Abis ngubah `.env`: `pm2 restart wacall`.
 - **Video call dan telepon grup ditolak.** Cuma telepon suara 1 lawan 1.
 - **Gantian ngomong, gak bisa motong.** Bot nunggu penelepon diam ±0,8 detik, baru jawab.
   Selama bot lagi ngomong, suara penelepon gak didengerin.
-- **Ada jeda ±2–5 detik sebelum bot jawab.** Waktunya kepake buat suara→teks, AI, terus teks→suara.
+- **Ada jeda ±1–2 detik sebelum bot jawab.** Bot nunggu kamu diam 0,8 detik biar omonganmu gak kepotong,
+  tapi suara→teks dan AI udah mulai jalan dari detik ke-0,4 (log: `⚡ udah diproses duluan`).
+  Kalau ternyata kamu lanjut ngomong, proses itu dibuang dan diulang. Efeknya, permintaan ke Groq bisa
+  sedikit lebih banyak (Whisper Groq ngitung minimal 10 detik audio per permintaan).
 - Blokir disimpan di memori, jadi ke-reset kalau `wacall` di-restart.
 - Suara bot pakai Google Translate TTS, layanan gak resmi tanpa key.
 - meowcaller bilang dukungan buat aplikasi WhatsApp yang gak pakai codec MLow masih dikerjain.
