@@ -40,6 +40,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata" // data zona waktu ikut di binary (Android gak selalu kebaca)
 
 	"github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/store"
@@ -66,6 +67,7 @@ type config struct {
 	SaveDir   string
 	DBPath    string
 	TTSLang   string
+	TZ        *time.Location
 }
 
 // loadEnv baca file KEY=VALUE (format .env bot). Variabel yang sudah ada di
@@ -141,6 +143,31 @@ func normNum(s string) string {
 	return strings.TrimPrefix(n, "0")
 }
 
+// loadTZ: zona waktu buat ngasih tau AI jam sekarang. CALL_TZ (mis. Asia/Makassar)
+// > TZ dari sistem > WIB (Asia/Jakarta).
+func loadTZ() *time.Location {
+	for _, name := range []string{os.Getenv("CALL_TZ"), os.Getenv("TZ"), "Asia/Jakarta"} {
+		if name == "" {
+			continue
+		}
+		if loc, err := time.LoadLocation(name); err == nil {
+			return loc
+		}
+		fmt.Printf("⚠️ zona waktu %q gak dikenal, dilewati\n", name)
+	}
+	return time.UTC
+}
+
+var (
+	hariID  = [...]string{"Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"}
+	bulanID = [...]string{"Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"}
+)
+
+// waktuID: "Selasa, 8 Desember 2026, jam 15.24 WIB"
+func waktuID(t time.Time) string {
+	return fmt.Sprintf("%s, %d %s %d, jam %02d.%02d %s", hariID[t.Weekday()], t.Day(), bulanID[t.Month()-1], t.Year(), t.Hour(), t.Minute(), t.Format("MST"))
+}
+
 func loadConfig() config {
 	c := config{
 		GroqKey:   envOr("GROQ_KEY", ""),
@@ -154,6 +181,7 @@ func loadConfig() config {
 		SaveDir:   envOr("CALL_REKAM_DIR", ""),
 		DBPath:    envOr("CALL_DB", "wa-call.db"),
 		TTSLang:   envOr("CALL_TTS_LANG", "id"),
+		TZ:        loadTZ(),
 	}
 	for _, n := range strings.Split(envOr("CALL_ALLOW", ""), ",") {
 		if n = normNum(n); n != "" {
@@ -694,10 +722,16 @@ func (s *session) hangup(reason string) {
 }
 
 func (s *session) systemExtra() string {
-	if s.name == "" {
-		return "Nama penelepon gak diketahui."
+	tz := s.app.cfg.TZ
+	if tz == nil {
+		tz = time.UTC
 	}
-	return "Nama penelepon: " + s.name + ". Sesekali panggil pakai namanya biar akrab (jangan tiap kalimat)."
+	x := "Waktu sekarang: " + waktuID(time.Now().In(tz)) + ". Kalau ditanya jam/tanggal/hari, pakai ini; jangan ngarang.\n" +
+		"Kamu udah nyapa di awal telepon, jadi jangan buka jawaban pakai \"halo\" lagi.\n"
+	if s.name == "" {
+		return x + "Nama penelepon gak diketahui."
+	}
+	return x + "Nama penelepon: " + s.name + ". Sesekali panggil pakai namanya biar akrab (jangan tiap kalimat)."
 }
 
 func (s *session) turn(pcm []float32) {
@@ -929,6 +963,7 @@ func main() {
 	if used != "" {
 		fmt.Println("📄 pakai config:", used)
 	}
+	fmt.Printf("🕒 zona waktu %s, sekarang %s (salah? isi CALL_TZ di .env)\n", cfg.TZ, waktuID(time.Now().In(cfg.TZ)))
 	if cfg.SaveDir != "" {
 		os.MkdirAll(cfg.SaveDir, 0o700)
 	}

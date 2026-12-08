@@ -326,3 +326,23 @@ func TestChatEmptyContentIsError(t *testing.T) {
 		t.Fatalf("err = %v, harusnya error kosong + finish_reason", err)
 	}
 }
+
+func TestWaktuID(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := waktuID(time.Date(2026, 12, 8, 15, 4, 0, 0, loc))
+	if want := "Selasa, 8 Desember 2026, jam 15.04 WIB"; got != want {
+		t.Fatalf("waktuID = %q, want %q", got, want)
+	}
+	t.Setenv("CALL_TZ", "Asia/Makassar")
+	if l := loadTZ(); l.String() != "Asia/Makassar" {
+		t.Fatalf("CALL_TZ gak kepakai: %s", l)
+	}
+	t.Setenv("CALL_TZ", "")
+	t.Setenv("TZ", "")
+	if l := loadTZ(); l.String() != "Asia/Jakarta" {
+		t.Fatalf("default harusnya Asia/Jakarta, dapet %s", l)
+	}
+}
