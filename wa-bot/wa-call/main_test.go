@@ -185,13 +185,13 @@ func TestGroqSTTAndChat(t *testing.T) {
 	if gotModel != "whisper-x" || gotLang != "id" || gotWav != 44+meowcaller.SampleRate*2 {
 		t.Fatalf("request STT salah: model=%s lang=%s wav=%d", gotModel, gotLang, gotWav)
 	}
-	r, err := chat(context.Background(), cfg, []chatMsg{{Role: "user", Content: "halo bot"}})
+	r, err := chat(context.Background(), cfg, "", []chatMsg{{Role: "user", Content: "halo bot"}})
 	if err != nil || !r.Tutup || r.Jawaban != "Teleponnya aku tutup." {
 		t.Fatalf("chat = %+v, %v", r, err)
 	}
 	// Model gak ngikutin JSON → teksnya dipakai sebagai jawaban biasa.
 	reply = "Halo juga!"
-	r, _ = chat(context.Background(), cfg, []chatMsg{{Role: "user", Content: "halo bot"}})
+	r, _ = chat(context.Background(), cfg, "", []chatMsg{{Role: "user", Content: "halo bot"}})
 	if r.Tutup || r.Jawaban != "Halo juga!" {
 		t.Fatalf("fallback teks = %+v", r)
 	}
@@ -242,4 +242,70 @@ func TestSpeakSourceLive(t *testing.T) {
 		}
 	}
 	t.Logf("TTS %d potongan, %.1f dtk audio", len(files), sec)
+}
+
+func TestGreetingText(t *testing.T) {
+	cases := []struct{ tpl, name, want string }{
+		{"Halo {nama}, ada yang bisa aku bantu?", "Budi", "Halo Budi, ada yang bisa aku bantu?"},
+		{"Halo {nama}, ada yang bisa aku bantu?", "", "Halo, ada yang bisa aku bantu?"},
+		{"Hai, ini asisten.", "Budi", "Hai, ini asisten."},
+	}
+	for _, c := range cases {
+		if got := greetingText(c.tpl, c.name); got != c.want {
+			t.Errorf("greetingText(%q,%q)=%q want %q", c.tpl, c.name, got, c.want)
+		}
+	}
+}
+
+func TestNameClean(t *testing.T) {
+	cases := map[string]string{
+		"Budi 😎🔥":            "Budi",
+		"  ~Unity_Enjoyer~ ": "Unity Enjoyer",
+		"🔥🔥":                 "",
+		"Ani-Lestari":        "Ani-Lestari",
+	}
+	for in, want := range cases {
+		if got := nameClean(in); got != want {
+			t.Errorf("nameClean(%q)=%q want %q", in, got, want)
+		}
+	}
+}
+
+// Kondisi kayak telepon beneran: frame panjangnya acak (ngikut RTP), ada
+// noise latar lumayan (0,01), dan omongan pelan (0,05). Versi lama ambangnya
+// ikut naik ngikutin rata-rata suara, jadi omongan pelan bisa gak kedeteksi.
+func TestVADVariableFramesNoisyLine(t *testing.T) {
+	got := make(chan []float32, 4)
+	old := startTurn
+	startTurn = func(s *session, pcm []float32) { got <- pcm }
+	defer func() { startTurn = old }()
+
+	s := &session{}
+	sizes := []int{320, 960, 1280, 640, 960, 1920, 480}
+	pos, k := 0, 0
+	feed := func(amp float64, dur float64) {
+		end := pos + int(dur*meowcaller.SampleRate)
+		for pos < end {
+			n := sizes[k%len(sizes)]
+			k++
+			f := make([]float32, n)
+			for i := range f {
+				f[i] = float32(amp * math.Sin(2*math.Pi*220*float64(pos+i)/meowcaller.SampleRate))
+			}
+			s.WriteFrame(f)
+			pos += n
+		}
+	}
+	feed(0.01, 3)   // 3 dtk noise latar
+	feed(0.05, 1.5) // omongan pelan
+	feed(0.01, 1.5) // noise lagi
+	select {
+	case pcm := <-got:
+		sec := float64(len(pcm)) / meowcaller.SampleRate
+		if sec < 1.5 || sec > 3 {
+			t.Fatalf("panjang giliran %.2fs, harusnya ~1,5s + preroll + ekor", sec)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("omongan pelan di jalur berisik gak kedeteksi (ambang %.4f)", s.threshold())
+	}
 }

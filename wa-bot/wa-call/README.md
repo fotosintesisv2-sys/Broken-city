@@ -51,6 +51,18 @@ pm2 save
 pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban bot
 ```
 
+### Baca log telepon
+| Log | Artinya |
+|---|---|
+| `tersambung (nama: "Budi")` | Telepon nyambung. Nama kosong (`""`) = nama penelepon gak ketemu |
+| `👂 dengerin...` | Bot nunggu penelepon ngomong |
+| `🎚 suara masuk N potong, level rata2 X maks Y, ambang T` | Muncul tiap 5 detik. Kalau **maks** pas kamu ngomong gak pernah lewat **ambang**, berarti suaramu kepelanan buat bot |
+| `⚠️ 5 dtk terakhir GAK ADA suara masuk` | Suara penelepon gak nyampe ke bot sama sekali (masalah koneksi/codec, bukan soal pelan) |
+| `bunyi pendek ... diabaikan` | Ada suara tapi kurang dari 0,3 detik (klik, batuk) |
+| `🎙 nangkep omongan` | Omongan ketangkep, lagi diubah jadi teks |
+| `teks "..." diabaikan` | Whisper gak nangkep kata apa-apa |
+| `🗣 ...` / `🤖 ...` | Yang diomongin penelepon / jawaban bot |
+
 ## Pengaturan (`.env` bot, opsional)
 
 | Nama | Default | Fungsi |
@@ -58,7 +70,10 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_ALLOW` | kosong (semua boleh) | Nomor yang boleh nelpon, pisah koma, mis. `81234567890,6285xxx` |
 | `CALL_BLOCK_MIN` | `60` | Lama blokir (menit) buat nomor yang ngomongin kekerasan |
 | `CALL_MAX_MIN` | `10` | Batas panjang satu telepon (menit) |
-| `CALL_GREETING` | `Halo, ini asisten bot. Ada yang bisa aku bantu?` | Kalimat pembuka |
+| `CALL_GREETING` | `Halo {nama}, ada yang bisa aku bantu?` | Kalimat pembuka. `{nama}` diganti nama penelepon (nama kontak di HP bot, kalau gak ada pakai nama profil WA-nya). Kalau namanya gak ketemu, `{nama}` dibuang: jadi `Halo, ada yang bisa aku bantu?` |
+| `CALL_GREET_DELAY_MS` | `2000` | Abis diangkat, bot diam dulu segini (milidetik). Kalau penelepon ngomong duluan, langsung dijawab tanpa sapaan. Kalau tetap diam, baru bot nyapa |
+| `CALL_REKAM_DIR` | kosong (mati) | Folder buat nyimpen tiap omongan yang ditangkap bot (`.wav`). Buat ngecek bot dengernya kayak gimana. Ingat hapus lagi, isinya suara orang |
+| `CALL_LOG` | `warn` | Isi `debug` buat log detail koneksi & audio telepon (buat lapor bug) |
 | `CALL_MODEL` | sama dengan `GROQ_MODEL` | Model AI buat telepon |
 | `CALL_STT_MODEL` | `whisper-large-v3-turbo` | Model Groq buat ngubah suara jadi teks |
 | `CALL_WA_VERSION` | otomatis (versi terbaru) | Patok versi WhatsApp Web manual kalau muncul `Client outdated (405)`, mis. `2.3000.1057874394` |

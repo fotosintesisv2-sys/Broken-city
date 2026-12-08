@@ -48,6 +48,7 @@ import (
 	"github.com/polymorfa/hypermeow/types/events"
 	waLog "github.com/polymorfa/hypermeow/util/log"
 	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
 	_ "modernc.org/sqlite" // driver sqlite Go murni (tanpa CGO) — jalan di Termux
 )
 
@@ -61,6 +62,8 @@ type config struct {
 	BlockFor  time.Duration
 	MaxCall   time.Duration
 	Greeting  string
+	GreetWait time.Duration
+	SaveDir   string
 	DBPath    string
 	TTSLang   string
 }
@@ -114,6 +117,14 @@ func envMinutes(k string, def int) time.Duration {
 	return time.Duration(n) * time.Minute
 }
 
+func envMillis(k string, def int) time.Duration {
+	n, err := strconv.Atoi(envOr(k, strconv.Itoa(def)))
+	if err != nil || n < 0 {
+		n = def
+	}
+	return time.Duration(n) * time.Millisecond
+}
+
 // normNum: buang @domain, :device, non-digit, dan awalan 0/62 → bentuk "8xxx".
 func normNum(s string) string {
 	if i := strings.IndexAny(s, "@:"); i >= 0 {
@@ -138,7 +149,9 @@ func loadConfig() config {
 		Allow:     map[string]bool{},
 		BlockFor:  envMinutes("CALL_BLOCK_MIN", 60),
 		MaxCall:   envMinutes("CALL_MAX_MIN", 10),
-		Greeting:  envOr("CALL_GREETING", "Halo, ini asisten bot. Ada yang bisa aku bantu?"),
+		Greeting:  envOr("CALL_GREETING", "Halo {nama}, ada yang bisa aku bantu?"),
+		GreetWait: envMillis("CALL_GREET_DELAY_MS", 2000),
+		SaveDir:   envOr("CALL_REKAM_DIR", ""),
 		DBPath:    envOr("CALL_DB", "wa-call.db"),
 		TTSLang:   envOr("CALL_TTS_LANG", "id"),
 	}
@@ -289,8 +302,12 @@ type aiReply struct {
 
 var thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
-func chat(ctx context.Context, cfg config, history []chatMsg) (aiReply, error) {
-	msgs := append([]chatMsg{{Role: "system", Content: systemPrompt}}, history...)
+func chat(ctx context.Context, cfg config, extra string, history []chatMsg) (aiReply, error) {
+	sys := systemPrompt
+	if extra != "" {
+		sys += "\n\n" + extra
+	}
+	msgs := append([]chatMsg{{Role: "system", Content: sys}}, history...)
 	reqBody, _ := json.Marshal(map[string]any{
 		"model":           cfg.ChatModel,
 		"messages":        msgs,
@@ -440,12 +457,19 @@ func speakSource(ctx context.Context, cfg config, text string) (meowcaller.Audio
 
 // ── satu sesi telepon ────────────────────────────────────────
 
+// Deteksi omongan (VAD) dihitung pakai DURASI (jumlah sampel), bukan jumlah
+// frame: frame dari meowcaller diselaraskan ke timestamp RTP, jadi panjangnya
+// gak selalu 60 ms.
 const (
-	frameDur       = 60 * time.Millisecond // 1 frame meowcaller
-	preRollFrames  = 5                     // ~300 ms sebelum mulai ngomong ikut disimpan
-	endSilence     = 13                    // ~780 ms hening = giliran selesai
-	minSpeech      = 6                     // < ~360 ms dianggap noise
-	maxUtterFrames = 250                   // ~15 dtk maksimal sekali ngomong
+	sr           = meowcaller.SampleRate
+	preRollSamp  = sr * 3 / 10 // 300 ms sebelum mulai ngomong ikut disimpan
+	endSilSamp   = sr * 8 / 10 // 800 ms hening = giliran selesai
+	minSpeechSmp = sr * 3 / 10 // < 300 ms suara = dianggap bunyi doang
+	maxUtterSamp = sr * 15     // maks 15 dtk sekali ngomong
+	thrMin       = 0.006       // ambang minimal (RMS)
+	thrMax       = 0.03        // ambang maksimal: omongan normal pasti lewat
+	noiseInit    = 0.003       // tebakan awal noise sebelum ada data
+	speechFactor = 3.5         // suara = > 3,5x noise
 )
 
 type session struct {
@@ -453,6 +477,7 @@ type session struct {
 	call   *meowcaller.Call
 	who    string // nomor (atau LID) penelepon, buat log
 	num    string // nomor ter-normalisasi buat blokir
+	name   string // nama penelepon (bisa kosong)
 	player *meowcaller.Player
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -460,69 +485,91 @@ type session struct {
 	mu       sync.Mutex
 	busy     bool // lagi proses / lagi ngomong → suara penelepon diabaikan
 	ending   bool
+	greeted  bool
 	history  []chatMsg
 	noise    float64
 	inSpeech bool
-	speech   int
-	silence  int
+	speechS  int // sampel yang "keras" di giliran ini
+	silS     int // sampel hening berturut-turut
 	buf      []float32
-	preroll  [][]float32
+	preroll  []float32
 	maxTimer *time.Timer
+
+	// statistik buat log diagnosa
+	stFrames int
+	stSum    float64
+	stMax    float64
 }
 
 func rms(f []float32) float64 {
+	if len(f) == 0 {
+		return 0
+	}
 	var s float64
 	for _, v := range f {
 		s += float64(v) * float64(v)
 	}
-	return math.Sqrt(s / float64(len(f)+1))
+	return math.Sqrt(s / float64(len(f)))
 }
 
-// WriteFrame: VAD sederhana berbasis energi dengan noise floor adaptif.
+func (s *session) threshold() float64 {
+	return math.Min(thrMax, math.Max(thrMin, s.noise*speechFactor))
+}
+
+// WriteFrame: dipanggil meowcaller tiap ada potongan suara penelepon.
 func (s *session) WriteFrame(frame []float32) error {
+	if len(frame) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	e := rms(frame)
+	s.stFrames++
+	s.stSum += e
+	s.stMax = math.Max(s.stMax, e)
 	if s.busy || s.ending {
 		return nil
 	}
-	e := rms(frame)
 	if s.noise == 0 {
-		s.noise = e
+		s.noise = noiseInit
 	}
-	thr := math.Max(0.012, s.noise*3)
-	loud := e > thr
+	loud := e > s.threshold()
+	n := len(frame)
 	if !s.inSpeech {
-		if !loud {
-			s.noise = s.noise*0.95 + e*0.05
+		// Noise floor: cepet turun, pelan naik — jadi omongan gak ikut
+		// ngangkat ambang (bug versi lama: ambang ngikutin rata-rata semua suara).
+		if e < s.noise {
+			s.noise = s.noise*0.7 + e*0.3
+		} else if !loud {
+			s.noise = s.noise*0.98 + e*0.02
 		}
-		s.preroll = append(s.preroll, append([]float32(nil), frame...))
-		if len(s.preroll) > preRollFrames {
-			s.preroll = s.preroll[1:]
+		s.preroll = append(s.preroll, frame...)
+		if len(s.preroll) > preRollSamp {
+			s.preroll = s.preroll[len(s.preroll)-preRollSamp:]
 		}
 		if loud {
-			s.inSpeech, s.speech, s.silence = true, 1, 0
-			s.buf = s.buf[:0]
-			for _, p := range s.preroll {
-				s.buf = append(s.buf, p...)
-			}
+			s.inSpeech, s.speechS, s.silS = true, n, 0
+			s.buf = append(s.buf[:0], s.preroll...)
 		}
 		return nil
 	}
 	s.buf = append(s.buf, frame...)
 	if loud {
-		s.speech++
-		s.silence = 0
+		s.speechS += n
+		s.silS = 0
 	} else {
-		s.silence++
+		s.silS += n
 	}
-	total := len(s.buf) / meowcaller.FrameSamples
-	if s.silence >= endSilence || total >= maxUtterFrames {
+	if s.silS >= endSilSamp || len(s.buf) >= maxUtterSamp {
 		s.inSpeech = false
-		s.preroll = nil
-		if s.speech >= minSpeech {
+		s.preroll = s.preroll[:0]
+		if s.speechS >= minSpeechSmp {
 			pcm := append([]float32(nil), s.buf...)
 			s.busy = true
+			s.greeted = true // penelepon udah ngomong duluan → gak usah sapaan pembuka
 			go startTurn(s, pcm)
+		} else {
+			fmt.Printf("[call %s] bunyi pendek %.2fs diabaikan\n", s.who, float64(s.speechS)/sr)
 		}
 	}
 	return nil
@@ -532,6 +579,42 @@ func (s *session) Close() error { return nil }
 
 // startTurn dipanggil tiap penelepon selesai ngomong (bisa diganti di tes).
 var startTurn = func(s *session, pcm []float32) { s.turn(pcm) }
+
+// statLoop: tiap 5 dtk tulis level suara yang masuk ke log — buat ngecek
+// "bot gak denger" itu karena suaranya gak nyampe, kepelanan, atau lagi sibuk.
+func (s *session) statLoop() {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+		}
+		s.mu.Lock()
+		frames, avg, max := s.stFrames, 0.0, s.stMax
+		if frames > 0 {
+			avg = s.stSum / float64(frames)
+		}
+		state := "dengerin"
+		switch {
+		case s.ending:
+			state = "nutup"
+		case s.busy:
+			state = "sibuk (mikir/ngomong)"
+		case s.inSpeech:
+			state = "lagi nangkep omongan"
+		}
+		thr := s.threshold()
+		s.stFrames, s.stSum, s.stMax = 0, 0, 0
+		s.mu.Unlock()
+		if frames == 0 {
+			fmt.Printf("[call %s] ⚠️ 5 dtk terakhir GAK ADA suara masuk dari penelepon (status: %s)\n", s.who, state)
+		} else {
+			fmt.Printf("[call %s] 🎚 suara masuk %d potong, level rata2 %.4f maks %.4f, ambang %.4f, status: %s\n", s.who, frames, avg, max, thr, state)
+		}
+	}
+}
 
 // say: ucapkan teks; then (boleh nil) dipanggil setelah selesai ngomong.
 func (s *session) say(text string, then func()) {
@@ -545,7 +628,7 @@ func (s *session) say(text string, then func()) {
 	}
 	s.player.OnFinish(func() {
 		// jeda dikit biar ekor suara bot gak kebaca sebagai suara penelepon
-		time.AfterFunc(250*time.Millisecond, func() {
+		time.AfterFunc(300*time.Millisecond, func() {
 			if then != nil {
 				then()
 			}
@@ -557,8 +640,39 @@ func (s *session) say(text string, then func()) {
 func (s *session) listen() {
 	s.mu.Lock()
 	s.busy = false
+	s.inSpeech = false
 	s.buf = s.buf[:0]
+	s.preroll = s.preroll[:0]
 	s.mu.Unlock()
+	fmt.Printf("[call %s] 👂 dengerin...\n", s.who)
+}
+
+// greet: sapaan pembuka, cuma kalau penelepon belum ngomong duluan.
+func (s *session) greet() {
+	s.mu.Lock()
+	if s.greeted || s.busy || s.inSpeech || s.ending {
+		s.mu.Unlock()
+		return
+	}
+	s.greeted = true
+	s.busy = true
+	s.mu.Unlock()
+	text := greetingText(s.app.cfg.Greeting, s.name)
+	fmt.Printf("[call %s] 🤖 %s\n", s.who, text)
+	s.mu.Lock()
+	s.history = append(s.history, chatMsg{Role: "assistant", Content: text})
+	s.mu.Unlock()
+	s.say(text, s.listen)
+}
+
+// greetingText isi {nama} di sapaan; kalau nama gak ada, buang placeholder-nya rapi.
+func greetingText(tpl, name string) string {
+	if name != "" {
+		return strings.ReplaceAll(tpl, "{nama}", name)
+	}
+	t := strings.ReplaceAll(tpl, " {nama}", "")
+	t = strings.ReplaceAll(t, "{nama}", "")
+	return strings.Join(strings.Fields(strings.ReplaceAll(t, " ,", ",")), " ")
 }
 
 func (s *session) hangup(reason string) {
@@ -575,9 +689,24 @@ func (s *session) hangup(reason string) {
 	}
 }
 
+func (s *session) systemExtra() string {
+	if s.name == "" {
+		return "Nama penelepon gak diketahui."
+	}
+	return "Nama penelepon: " + s.name + ". Sesekali panggil pakai namanya biar akrab (jangan tiap kalimat)."
+}
+
 func (s *session) turn(pcm []float32) {
 	ctx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
 	defer cancel()
+	sec := float64(len(pcm)) / sr
+	fmt.Printf("[call %s] 🎙 nangkep omongan %.1f dtk, diubah jadi teks...\n", s.who, sec)
+	if s.app.cfg.SaveDir != "" {
+		p := filepath.Join(s.app.cfg.SaveDir, fmt.Sprintf("%s_%d.wav", time.Now().Format("20060102-150405"), len(pcm)))
+		if err := os.WriteFile(p, wavBytes(pcm), 0o600); err == nil {
+			fmt.Printf("[call %s] 💾 rekaman: %s\n", s.who, p)
+		}
+	}
 	text, err := transcribe(ctx, s.app.cfg, pcm)
 	if err != nil {
 		fmt.Printf("[call %s] STT gagal: %v\n", s.who, err)
@@ -585,6 +714,7 @@ func (s *session) turn(pcm []float32) {
 		return
 	}
 	if len([]rune(text)) < 2 || whisperJunk.MatchString(text) {
+		fmt.Printf("[call %s] teks %q diabaikan (kosong / halusinasi Whisper)\n", s.who, text)
 		s.listen()
 		return
 	}
@@ -598,7 +728,7 @@ func (s *session) turn(pcm []float32) {
 	hist := append([]chatMsg(nil), s.history...)
 	s.mu.Unlock()
 
-	r, err := chat(ctx, s.app.cfg, hist)
+	r, err := chat(ctx, s.app.cfg, s.systemExtra(), hist)
 	if err != nil {
 		fmt.Printf("[call %s] AI gagal: %v\n", s.who, err)
 		s.say("Maaf, otakku lagi error sebentar. Coba tanya lagi ya.", s.listen)
@@ -658,6 +788,44 @@ func (a *app) callerNumber(peer types.JID) string {
 	return normNum(peer.User)
 }
 
+// nameClean: buang emoji/simbol biar enak diucapin TTS.
+var nameJunk = regexp.MustCompile(`[^\p{L}\p{N} .'-]+`)
+
+func nameClean(n string) string {
+	n = strings.Join(strings.Fields(nameJunk.ReplaceAllString(n, " ")), " ")
+	if r := []rune(n); len(r) > 30 {
+		n = strings.TrimSpace(string(r[:30]))
+	}
+	return n
+}
+
+// callerName: nama penelepon dari kontak (nama yang disimpan di HP bot), kalau
+// gak ada pakai nama profil WA (push name) — push name kesimpen otomatis dari
+// pesan-pesan yang pernah dia kirim (keliatan sama perangkat ini).
+func (a *app) callerName(peer types.JID) string {
+	ctx := context.Background()
+	jids := []types.JID{peer.ToNonAD()}
+	if peer.Server == types.HiddenUserServer {
+		if pn, err := a.wa.Store.LIDs.GetPNForLID(ctx, peer); err == nil && !pn.IsEmpty() {
+			jids = append(jids, pn.ToNonAD())
+		}
+	} else if lid, err := a.wa.Store.LIDs.GetLIDForPN(ctx, peer); err == nil && !lid.IsEmpty() {
+		jids = append(jids, lid.ToNonAD())
+	}
+	for _, j := range jids {
+		c, err := a.wa.Store.Contacts.GetContact(ctx, j)
+		if err != nil || !c.Found {
+			continue
+		}
+		for _, n := range []string{c.FullName, c.FirstName, c.PushName, c.BusinessName} {
+			if n = nameClean(n); n != "" {
+				return n
+			}
+		}
+	}
+	return ""
+}
+
 func (a *app) onIncoming(call *meowcaller.Call) {
 	peer := call.Peer()
 	num := a.callerNumber(peer)
@@ -685,6 +853,7 @@ func (a *app) onIncoming(call *meowcaller.Call) {
 		reject("nomor lagi diblokir")
 		return
 	}
+	name := a.callerName(peer)
 	a.mu.Lock()
 	if a.cur != nil {
 		a.mu.Unlock()
@@ -692,15 +861,19 @@ func (a *app) onIncoming(call *meowcaller.Call) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{app: a, call: call, who: who, num: num, player: meowcaller.NewPlayer(), ctx: ctx, cancel: cancel, busy: true}
+	s := &session{app: a, call: call, who: who, num: num, name: name, player: meowcaller.NewPlayer(), ctx: ctx, cancel: cancel, busy: true}
 	a.cur = s
 	a.mu.Unlock()
 
 	call.Subscribe(s.player)
 	call.Receive(s)
 	call.OnReady(func() {
-		fmt.Printf("[call %s] tersambung\n", who)
-		s.say(a.cfg.Greeting, s.listen)
+		fmt.Printf("[call %s] tersambung (nama: %q)\n", who, s.name)
+		// Langsung dengerin; sapaan baru diucapin kalau penelepon diam
+		// CALL_GREET_DELAY_MS (default 2 dtk). Kalau dia ngomong duluan, langsung dijawab.
+		s.listen()
+		go s.statLoop()
+		time.AfterFunc(a.cfg.GreetWait, s.greet)
 		t := time.AfterFunc(a.cfg.MaxCall, func() {
 			s.mu.Lock()
 			s.busy = true
@@ -714,6 +887,7 @@ func (a *app) onIncoming(call *meowcaller.Call) {
 	call.OnEnd(func(reason string) {
 		fmt.Printf("[call %s] selesai (%s)\n", who, reason)
 		s.mu.Lock()
+		s.ending = true // biar sapaan/timer yang telat gak jalan lagi
 		if s.maxTimer != nil {
 			s.maxTimer.Stop()
 		}
@@ -746,6 +920,9 @@ func main() {
 	cfg := loadConfig()
 	if used != "" {
 		fmt.Println("📄 pakai config:", used)
+	}
+	if cfg.SaveDir != "" {
+		os.MkdirAll(cfg.SaveDir, 0o700)
 	}
 	if cfg.GroqKey == "" {
 		fmt.Println("❌ GROQ_KEY kosong. Isi di .env bot (dipakai buat suara→teks & AI).")
@@ -794,7 +971,12 @@ func main() {
 	wa := whatsmeow.NewClient(device, waLog.Stdout("WA", envOr("CALL_LOG", "WARN"), false))
 	a := &app{cfg: cfg, wa: wa, blk: map[string]time.Time{}}
 	// meowcaller WAJIB dibuat sebelum Connect (pasang handler <call> lebih dulu).
-	a.mc = meowcaller.NewClient(wa)
+	lvl, err := zerolog.ParseLevel(strings.ToLower(envOr("CALL_LOG", "warn")))
+	if err != nil {
+		lvl = zerolog.WarnLevel
+	}
+	mcLog := zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, NoColor: true, TimeFormat: "15:04:05"}).Level(lvl).With().Timestamp().Str("mod", "call").Logger()
+	a.mc = meowcaller.NewClient(wa, meowcaller.WithLogger(mcLog))
 	a.mc.OnIncomingCall(a.onIncoming)
 
 	wa.AddEventHandler(func(evt any) {

@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/polymorfa/hypermeow v0.0.0-20260906031440-90f9e4ec2c88
 	github.com/purpshell/meowcaller v0.0.0-20261207221343-b9b979318c24
+	github.com/rs/zerolog v1.35.1
 	modernc.org/sqlite v1.64.0
 )
 
@@ -27,7 +28,6 @@ require (
 	github.com/pion/transport/v4 v4.0.1 // indirect
 	github.com/polymorfa/libsignal-protocol-go v0.2.3-0.20260806162910-a2adef2e8a11 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	github.com/rs/zerolog v1.35.1 // indirect
 	go.mau.fi/util v0.9.12-0.20260717235539-f9ffa7eca58d // indirect
 	golang.org/x/crypto v0.54.0 // indirect
 	golang.org/x/exp v0.0.0-20260709172345-9ea1abe57597 // indirect
