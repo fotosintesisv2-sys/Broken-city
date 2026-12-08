@@ -309,3 +309,20 @@ func TestVADVariableFramesNoisyLine(t *testing.T) {
 		t.Fatalf("omongan pelan di jalur berisik gak kedeteksi (ambang %.4f)", s.threshold())
 	}
 }
+
+// Model "mikir" yang kehabisan token ngasih content kosong: harus jadi error
+// (biar bot bilang maaf), bukan jawaban kosong yang bikin bot diam aja.
+func TestChatEmptyContentIsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]string{"content": ""}, "finish_reason": "length"}}})
+	}))
+	defer srv.Close()
+	old := groqBase
+	groqBase = srv.URL
+	defer func() { groqBase = old }()
+	_, err := chat(context.Background(), config{GroqKey: "k", ChatModel: "m"}, "", []chatMsg{{Role: "user", Content: "x"}})
+	if err == nil || !strings.Contains(err.Error(), "finish_reason=length") {
+		t.Fatalf("err = %v, harusnya error kosong + finish_reason", err)
+	}
+}

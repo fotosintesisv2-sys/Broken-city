@@ -312,7 +312,7 @@ func chat(ctx context.Context, cfg config, extra string, history []chatMsg) (aiR
 		"model":           cfg.ChatModel,
 		"messages":        msgs,
 		"temperature":     0.6,
-		"max_tokens":      400,
+		"max_tokens":      1024, // model "mikir" (gpt-oss, qwen3) makan token buat mikir dulu
 		"response_format": map[string]string{"type": "json_object"},
 	})
 	req, _ := http.NewRequestWithContext(ctx, "POST", groqBase+"/chat/completions", bytes.NewReader(reqBody))
@@ -328,7 +328,8 @@ func chat(ctx context.Context, cfg config, extra string, history []chatMsg) (aiR
 	}
 	var out struct {
 		Choices []struct {
-			Message struct{ Content string }
+			Message      struct{ Content string }
+			FinishReason string `json:"finish_reason"`
 		}
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -338,6 +339,9 @@ func chat(ctx context.Context, cfg config, extra string, history []chatMsg) (aiR
 		return aiReply{}, errors.New("jawaban AI kosong")
 	}
 	raw := strings.TrimSpace(thinkRe.ReplaceAllString(out.Choices[0].Message.Content, ""))
+	if raw == "" {
+		return aiReply{}, fmt.Errorf("jawaban AI kosong (finish_reason=%s)", out.Choices[0].FinishReason)
+	}
 	var r aiReply
 	if i, j := strings.Index(raw, "{"), strings.LastIndex(raw, "}"); i >= 0 && j > i && json.Unmarshal([]byte(raw[i:j+1]), &r) == nil && strings.TrimSpace(r.Jawaban) != "" {
 		return r, nil
@@ -728,13 +732,17 @@ func (s *session) turn(pcm []float32) {
 	hist := append([]chatMsg(nil), s.history...)
 	s.mu.Unlock()
 
-	r, err := chat(ctx, s.app.cfg, s.systemExtra(), hist)
+	fmt.Printf("[call %s] 🧠 nanya AI (%s)...\n", s.who, s.app.cfg.ChatModel)
+	t0 := time.Now()
+	actx, acancel := context.WithTimeout(ctx, 25*time.Second)
+	r, err := chat(actx, s.app.cfg, s.systemExtra(), hist)
+	acancel()
 	if err != nil {
-		fmt.Printf("[call %s] AI gagal: %v\n", s.who, err)
+		fmt.Printf("[call %s] AI gagal setelah %.1f dtk: %v\n", s.who, time.Since(t0).Seconds(), err)
 		s.say("Maaf, otakku lagi error sebentar. Coba tanya lagi ya.", s.listen)
 		return
 	}
-	fmt.Printf("[call %s] 🤖 %s%s\n", s.who, r.Jawaban, map[bool]string{true: "  [TUTUP]", false: ""}[r.Tutup])
+	fmt.Printf("[call %s] 🤖 (%.1f dtk) %s%s\n", s.who, time.Since(t0).Seconds(), r.Jawaban, map[bool]string{true: "  [TUTUP]", false: ""}[r.Tutup])
 	s.mu.Lock()
 	s.history = append(s.history, chatMsg{Role: "assistant", Content: r.Jawaban})
 	s.mu.Unlock()
