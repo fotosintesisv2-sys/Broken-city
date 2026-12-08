@@ -1,0 +1,245 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/purpshell/meowcaller"
+)
+
+func frame(amp float64, hz float64, start int) []float32 {
+	f := make([]float32, meowcaller.FrameSamples)
+	for i := range f {
+		f[i] = float32(amp * math.Sin(2*math.Pi*hz*float64(start+i)/meowcaller.SampleRate))
+	}
+	return f
+}
+
+// Hening → ngomong 1,2 dtk → hening: harus kepicu tepat 1 giliran, panjang wajar.
+func TestVADOneUtterance(t *testing.T) {
+	got := make(chan []float32, 4)
+	old := startTurn
+	startTurn = func(s *session, pcm []float32) { got <- pcm }
+	defer func() { startTurn = old }()
+
+	s := &session{}
+	n := 0
+	feed := func(amp float64, frames int) {
+		for i := 0; i < frames; i++ {
+			s.WriteFrame(frame(amp, 220, n*meowcaller.FrameSamples))
+			n++
+		}
+	}
+	feed(0.002, 20) // noise pelan
+	feed(0.3, 20)   // ~1,2 dtk ngomong
+	feed(0.002, 20) // hening
+	select {
+	case pcm := <-got:
+		sec := float64(len(pcm)) / meowcaller.SampleRate
+		if sec < 1.2 || sec > 2.4 {
+			t.Fatalf("panjang giliran %.2fs, harusnya ~1,2s + preroll + ekor hening", sec)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("giliran gak kepicu")
+	}
+	// Selama busy (bot lagi proses), suara diabaikan.
+	feed(0.3, 20)
+	feed(0.002, 20)
+	select {
+	case <-got:
+		t.Fatal("suara pas bot sibuk harusnya diabaikan")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Bunyi pendek (klik / batuk < 360 ms) gak dianggap omongan.
+func TestVADIgnoresBlip(t *testing.T) {
+	got := make(chan []float32, 1)
+	old := startTurn
+	startTurn = func(s *session, pcm []float32) { got <- pcm }
+	defer func() { startTurn = old }()
+	s := &session{}
+	for i := 0; i < 10; i++ {
+		s.WriteFrame(frame(0.002, 220, 0))
+	}
+	for i := 0; i < 3; i++ {
+		s.WriteFrame(frame(0.3, 220, 0))
+	}
+	for i := 0; i < 20; i++ {
+		s.WriteFrame(frame(0.002, 220, 0))
+	}
+	select {
+	case <-got:
+		t.Fatal("blip pendek harusnya diabaikan")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSplitForTTS(t *testing.T) {
+	long := strings.Repeat("Ini kalimat yang lumayan panjang buat dites. ", 12)
+	parts := splitForTTS(long, 180)
+	if len(parts) < 2 {
+		t.Fatalf("harusnya kepotong, dapet %d bagian", len(parts))
+	}
+	for _, p := range parts {
+		if len([]rune(p)) > 180 || p == "" {
+			t.Fatalf("bagian gak valid (%d char): %q", len([]rune(p)), p)
+		}
+	}
+	if strings.Join(strings.Fields(strings.Join(parts, " ")), " ") != strings.Join(strings.Fields(long), " ") {
+		t.Fatal("isi teks berubah setelah dipotong")
+	}
+}
+
+func TestWhisperJunk(t *testing.T) {
+	for _, s := range []string{"Terima kasih.", "terima kasih sudah menonton", "Thank you.", "..."} {
+		if !whisperJunk.MatchString(s) {
+			t.Errorf("%q harusnya dianggap sampah", s)
+		}
+	}
+	for _, s := range []string{"Terima kasih, terus gimana caranya?", "Halo", "cuaca hari ini gimana"} {
+		if whisperJunk.MatchString(s) {
+			t.Errorf("%q harusnya bukan sampah", s)
+		}
+	}
+}
+
+func TestLoadEnv(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".env")
+	os.WriteFile(p, []byte("# komentar\nWACALL_T1=abc\nWACALL_T2= spasi \nWACALL_T3=   # kosong\nWACALL_T4=\"kutip\" # catatan\n"), 0o600)
+	for _, k := range []string{"WACALL_T1", "WACALL_T2", "WACALL_T3", "WACALL_T4"} {
+		os.Unsetenv(k)
+	}
+	if got := loadEnv(filepath.Join(dir, "gak-ada"), p); got != p {
+		t.Fatalf("file yang dipakai %q", got)
+	}
+	want := map[string]string{"WACALL_T1": "abc", "WACALL_T2": "spasi", "WACALL_T3": "", "WACALL_T4": "kutip"}
+	for k, v := range want {
+		if os.Getenv(k) != v {
+			t.Errorf("%s = %q, harusnya %q", k, os.Getenv(k), v)
+		}
+	}
+}
+
+func TestNormNum(t *testing.T) {
+	for in, want := range map[string]string{"6281234@s.whatsapp.net": "81234", "081234": "81234", "+62 812-34": "81234", "81234:5@s.whatsapp.net": "81234"} {
+		if got := normNum(in); got != want {
+			t.Errorf("normNum(%q) = %q, harusnya %q", in, got, want)
+		}
+	}
+}
+
+// Server palsu ala Groq: cek format request STT & chat + parsing jawabannya.
+func TestGroqSTTAndChat(t *testing.T) {
+	var gotModel, gotLang string
+	var gotWav int
+	reply := `<think>mikir</think>{"tutup": true, "jawaban": "Teleponnya aku tutup."}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer k" {
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/audio/transcriptions":
+			r.ParseMultipartForm(10 << 20)
+			gotModel, gotLang = r.FormValue("model"), r.FormValue("language")
+			f, _, _ := r.FormFile("file")
+			b, _ := io.ReadAll(f)
+			gotWav = len(b)
+			json.NewEncoder(w).Encode(map[string]string{"text": " halo bot "})
+		case "/chat/completions":
+			var body struct {
+				Messages []chatMsg
+				Model    string
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			if body.Messages[0].Role != "system" || body.Messages[len(body.Messages)-1].Content != "halo bot" {
+				w.WriteHeader(400)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": reply}}}})
+		}
+	}))
+	defer srv.Close()
+	old := groqBase
+	groqBase = srv.URL
+	defer func() { groqBase = old }()
+
+	cfg := config{GroqKey: "k", STTModel: "whisper-x", ChatModel: "m"}
+	pcm := make([]float32, meowcaller.SampleRate) // 1 dtk
+	text, err := transcribe(context.Background(), cfg, pcm)
+	if err != nil || text != "halo bot" {
+		t.Fatalf("transcribe = %q, %v", text, err)
+	}
+	if gotModel != "whisper-x" || gotLang != "id" || gotWav != 44+meowcaller.SampleRate*2 {
+		t.Fatalf("request STT salah: model=%s lang=%s wav=%d", gotModel, gotLang, gotWav)
+	}
+	r, err := chat(context.Background(), cfg, []chatMsg{{Role: "user", Content: "halo bot"}})
+	if err != nil || !r.Tutup || r.Jawaban != "Teleponnya aku tutup." {
+		t.Fatalf("chat = %+v, %v", r, err)
+	}
+	// Model gak ngikutin JSON → teksnya dipakai sebagai jawaban biasa.
+	reply = "Halo juga!"
+	r, _ = chat(context.Background(), cfg, []chatMsg{{Role: "user", Content: "halo bot"}})
+	if r.Tutup || r.Jawaban != "Halo juga!" {
+		t.Fatalf("fallback teks = %+v", r)
+	}
+	// Key salah → pesan jelas.
+	cfg.GroqKey = "salah"
+	if _, err := transcribe(context.Background(), cfg, pcm); err == nil || !strings.Contains(err.Error(), "GROQ_KEY") {
+		t.Fatalf("error key salah = %v", err)
+	}
+}
+
+// TTS asli (Google) → frame 16 kHz yang bisa dikirim ke telepon. Butuh internet.
+func TestSpeakSourceLive(t *testing.T) {
+	if os.Getenv("WACALL_LIVE") == "" {
+		t.Skip("set WACALL_LIVE=1 buat tes TTS asli")
+	}
+	text := "Halo, ini asisten bot. " + strings.Repeat("Kalimat ini dipakai buat ngetes potongan teks yang panjang. ", 5)
+	src, err := speakSource(context.Background(), config{TTSLang: "id"}, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := src.(*seqSource)
+	files := append([]string(nil), q.files...)
+	if len(files) < 2 {
+		t.Fatalf("harusnya >1 potongan TTS, dapet %d", len(files))
+	}
+	frames := 0
+	for {
+		f, err := src.ReadFrame()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f) == 0 {
+			t.Fatal("frame kosong")
+		}
+		frames += len(f)
+	}
+	sec := float64(frames) / meowcaller.SampleRate
+	if sec < 8 {
+		t.Fatalf("audio TTS cuma %.1fs", sec)
+	}
+	src.Close()
+	for _, f := range files {
+		if _, err := os.Stat(f); err == nil {
+			t.Fatalf("file sementara %s belum dihapus", f)
+		}
+	}
+	t.Logf("TTS %d potongan, %.1f dtk audio", len(files), sec)
+}

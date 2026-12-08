@@ -72,6 +72,12 @@ Menu tombol (`.yt`, `.tt`, `.sv`) pakai gambar `assets/banner.jpg` sebagai
 banner di atas tombol. Ganti file itu kalau mau banner lain (JPG, ±16:9 /
 3:2, usahakan < 200 KB). Kalau filenya gak ada, menu tetap jalan tanpa gambar.
 
+## Telepon AI (`wa-call/`, eksperimental)
+
+Program terpisah (Go) yang ngangkat telepon WhatsApp ke nomor bot, ngobrol pakai AI,
+dan nutup telepon kalau penelepon ngomongin kekerasan nyata. Cara pasang & batasannya
+ada di [`wa-call/README.md`](wa-call/README.md).
+
 ## Hosting gratis 24 jam
 
 | Pilihan | Spek gratis | Catatan |
