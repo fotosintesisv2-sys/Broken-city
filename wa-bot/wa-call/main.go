@@ -69,6 +69,11 @@ type config struct {
 	SaveDir   string
 	DBPath    string
 	TTSLang   string
+	TTS       string // "edge" (natural) atau "google"
+	TTSVoice  string
+	TTSRate   string
+	TTSPitch  string
+	Python    string
 	TZ        *time.Location
 	Reasoning string
 }
@@ -192,11 +197,16 @@ func loadConfig() config {
 		Allow:     map[string]bool{},
 		BlockFor:  envMinutes("CALL_BLOCK_MIN", 60),
 		MaxCall:   envMinutes("CALL_MAX_MIN", 10),
-		Greeting:  envOr("CALL_GREETING", "Halo {nama}, ada yang bisa aku bantu?"),
+		Greeting:  envOr("CALL_GREETING", "Yo {nama}. Ada apa?"),
 		GreetWait: envMillis("CALL_GREET_DELAY_MS", 2000),
 		SaveDir:   envOr("CALL_REKAM_DIR", ""),
 		DBPath:    envOr("CALL_DB", "wa-call.db"),
 		TTSLang:   envOr("CALL_TTS_LANG", "id"),
+		TTS:       strings.ToLower(envOr("CALL_TTS", "edge")),
+		TTSVoice:  envOr("CALL_TTS_VOICE", "id-ID-ArdiNeural"),
+		TTSRate:   envOr("CALL_TTS_RATE", "+20%"),
+		TTSPitch:  envOr("CALL_TTS_PITCH", "-15Hz"),
+		Python:    envOr("CALL_PYTHON", "python3"),
 		TZ:        loadTZ(),
 		Reasoning: envOr("CALL_REASONING", "low"),
 	}
@@ -339,15 +349,16 @@ func transcribe(ctx context.Context, cfg config, pcm []float32) (string, error) 
 var whisperJunk = regexp.MustCompile(`(?i)^(terima kasih( (sudah|telah) menonton)?|thank you( for watching)?|subtitle[s]? by.*|\W*)[.!]?$`)
 
 // defaultGaya: kepribadian bot di telepon. Bisa diganti lewat CALL_GAYA di .env.
-const defaultGaya = `Gayamu: anak gaul yang santai, kocak, dan suka nyeletuk sarkas kayak temen tongkrongan. Ikutin cara ngomong penelepon (gue/lu atau aku/kamu).
-- Kalau penelepon ngejek, ngatain, atau nge-roast kamu: jangan baper, bales balik pakai sarkas gaul yang lucu sambil ketawa. Tulis ketawanya "hahaha" atau "hehe" (JANGAN "wkwk", kebacanya aneh di suara). Boleh nyindir balik, tapi jangan nyerang agama, suku, ras, fisik, keluarga, dan jangan pakai kata jorok.
-- Pertanyaan serius tetap dijawab bener dan jelas, boleh diselipin bercanda dikit.`
+const defaultGaya = `Gayamu: gigachad. Cowok yang super pede, kalem, dan gak gampang goyah. Ikutin cara ngomong penelepon (gue/lu atau aku/kamu).
+- Ngomong kayak manusia di telepon, BUKAN kayak asisten AI: kalimat pendek, langsung ke inti, yakin. Jangan pakai basa-basi asisten kayak "ada yang bisa aku bantu", "tentu saja", "semoga membantu", "sebagai AI", "ada yang mau ditanyakan".
+- Kalau penelepon ngejek, ngatain, atau nge-roast kamu: santai, gak baper sama sekali, bales pakai sarkas yang pede dan lucu, kayak ejekannya gak ngaruh. Boleh ketawa kalem, tulis "heh" atau "hahaha" (JANGAN "wkwk", kebacanya aneh di suara). Jangan nyerang agama, suku, ras, fisik, keluarga, dan jangan pakai kata jorok.
+- Pertanyaan serius tetap dijawab bener, singkat, dan yakin.`
 
 const systemPrompt = `Kamu asisten yang lagi NGOBROL LEWAT TELEPON WhatsApp, pakai bahasa Indonesia.
 {gaya}
 
 Jawabanmu akan diubah jadi suara, jadi:
-- jawab singkat, 1 sampai 3 kalimat, kayak orang ngomong di telepon;
+- jawab singkat, 1 sampai 2 kalimat pendek, kayak orang ngomong di telepon;
 - tanpa emoji, tanpa markdown, tanpa daftar bernomor, tanpa link;
 - teks penelepon hasil pengenalan suara (Whisper) dan SERING salah dengar, terutama kata gaul atau ejekan pendek yang diulang-ulang.
 
@@ -525,7 +536,50 @@ func ttsFetch(ctx context.Context, cfg config, part string) ([]byte, error) {
 	return data, nil
 }
 
+// speakSource: teks → suara. Pakai Edge (natural) kalau siap; kalau gagal,
+// kalimat itu diucapin pakai Google biar telepon gak diam.
 func speakSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {
+	if cfg.TTS == "edge" && edgeEng != nil {
+		src, err := edgeSource(ctx, cfg, text)
+		if err == nil {
+			return src, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		fmt.Printf("⚠️ suara Edge gagal (%v), kalimat ini pakai suara Google\n", err)
+	}
+	return googleSource(ctx, cfg, text)
+}
+
+func edgeSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("teks kosong")
+	}
+	f, err := os.CreateTemp("", "wacall-edge-*.mp3")
+	if err != nil {
+		return nil, err
+	}
+	f.Close()
+	q := &seqSource{files: []string{f.Name()}}
+	if err := edgeEng.synth(ctx, cfg, text, f.Name()); err != nil {
+		q.Close()
+		return nil, err
+	}
+	if st, err := os.Stat(f.Name()); err != nil || st.Size() < 200 {
+		q.Close()
+		return nil, errors.New("hasil suara Edge kosong")
+	}
+	src, err := meowcaller.MP3File(f.Name())
+	if err != nil {
+		q.Close()
+		return nil, err
+	}
+	q.srcs = []meowcaller.AudioSource{src}
+	return q, nil
+}
+
+func googleSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {
 	parts := splitForTTS(text, 180)
 	// Semua potongan diunduh barengan (bukan satu-satu) biar jawaban panjang gak nambah lama.
 	datas := make([][]byte, len(parts))
@@ -950,11 +1004,11 @@ func (s *session) systemExtra() string {
 	x := "Waktu sekarang: " + waktuID(time.Now().In(tz)) + ". Kalau ditanya jam/tanggal/hari, pakai ini; jangan ngarang.\n"
 	switch {
 	case saidHi:
-		x += "Kamu udah nyapa di awal telepon, jadi jangan buka jawaban pakai \"halo\" lagi.\n"
+		x += "Kamu udah nyapa di awal telepon, jadi jangan buka jawaban pakai sapaan (\"halo\"/\"yo\") lagi.\n"
 	case s.name != "":
-		x += "Kamu BELUM nyapa: buka jawaban ini dengan \"Halo " + s.name + ",\" lalu langsung jawab.\n"
+		x += "Kamu BELUM nyapa: buka jawaban ini dengan \"Yo " + s.name + ",\" lalu langsung jawab.\n"
 	default:
-		x += "Kamu BELUM nyapa: buka jawaban ini dengan \"Halo,\" lalu langsung jawab.\n"
+		x += "Kamu BELUM nyapa: buka jawaban ini dengan \"Yo,\" lalu langsung jawab.\n"
 	}
 	if s.name == "" {
 		return x + "Nama penelepon gak diketahui."
@@ -1193,9 +1247,41 @@ func (a *app) onIncoming(call *meowcaller.Call) {
 	}
 }
 
+// cobaSuara: -coba-suara "teks" → coba-suara.mp3, buat nyetel suara tanpa nelpon.
+func cobaSuara(cfg config, text string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, _ := filepath.Abs("coba-suara.mp3")
+	var err error
+	if cfg.TTS == "edge" && edgeEng != nil {
+		err = edgeEng.synth(ctx, cfg, text, out)
+	} else {
+		var b bytes.Buffer
+		for _, part := range splitForTTS(text, 180) {
+			d, ferr := ttsFetch(ctx, cfg, part)
+			if ferr != nil {
+				err = ferr
+				break
+			}
+			b.Write(d)
+		}
+		if err == nil {
+			err = os.WriteFile(out, b.Bytes(), 0o644)
+		}
+	}
+	if err != nil {
+		fmt.Println("❌ gagal bikin suara:", err)
+		return 1
+	}
+	fmt.Println("✅ tersimpan:", out)
+	fmt.Println("   Dengerin: cp", out, "~/storage/downloads/  → buka di File Manager > Download")
+	return 0
+}
+
 func main() {
 	pair := flag.String("pair", "", "login pakai kode pairing: nomor bot, mis. 628123456789")
 	envFile := flag.String("env", "", "path file .env (default: .env lalu ../.env)")
+	coba := flag.String("coba-suara", "", `bikin coba-suara.mp3 dari teks ini pakai pengaturan suara sekarang, terus keluar`)
 	flag.Parse()
 
 	fixDNS()
@@ -1205,6 +1291,20 @@ func main() {
 		fmt.Println("📄 pakai config:", used)
 	}
 	fmt.Printf("🎙 suara→teks: %s | 🧠 AI: %s\n", cfg.STTModel, cfg.ChatModel)
+	if cfg.TTS == "edge" {
+		e := &edgeTTS{py: cfg.Python}
+		if err := e.start(); err != nil {
+			fmt.Printf("⚠️ suara Edge belum siap (%v)\n   Pasang: pip install edge-tts  → lalu pm2 restart wacall. Sementara pakai suara Google.\n", err)
+		} else {
+			edgeEng = e
+			fmt.Printf("🔊 suara: Edge %s (kecepatan %s, nada %s), edge-tts %s\n", cfg.TTSVoice, cfg.TTSRate, cfg.TTSPitch, e.version)
+		}
+	} else {
+		fmt.Println("🔊 suara: Google Translate")
+	}
+	if *coba != "" {
+		os.Exit(cobaSuara(cfg, *coba))
+	}
 	fmt.Printf("🕒 zona waktu %s, sekarang %s (salah? isi CALL_TZ di .env)\n", cfg.TZ, waktuID(time.Now().In(cfg.TZ)))
 	if cfg.SaveDir != "" {
 		os.MkdirAll(cfg.SaveDir, 0o700)

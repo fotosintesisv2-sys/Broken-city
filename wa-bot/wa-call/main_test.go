@@ -414,7 +414,7 @@ func TestGreetRetriesAfterBlip(t *testing.T) {
 	s.inSpeech = false
 	s.ending = true // biar retry-nya gak beneran manggil TTS di tes
 	s.mu.Unlock()
-	if !strings.Contains(s.systemExtra(), `BELUM nyapa: buka jawaban ini dengan "Halo Budi,"`) {
+	if !strings.Contains(s.systemExtra(), `BELUM nyapa: buka jawaban ini dengan "Yo Budi,"`) {
 		t.Fatalf("AI harus disuruh nyapa kalau belum: %s", s.systemExtra())
 	}
 	s.mu.Lock()

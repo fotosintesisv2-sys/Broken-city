@@ -3,7 +3,8 @@
 Kalau ada yang **nelpon nomor bot**, program ini:
 1. ngangkat teleponnya, lalu nyapa
 2. dengerin penelepon ngomong, terus ngubah suaranya jadi teks (Groq Whisper)
-3. ngejawab pakai AI (Groq) dan ngucapinnya ke dalam telepon (Google TTS, bahasa Indonesia)
+3. ngejawab pakai AI (Groq) dan ngucapinnya ke dalam telepon pakai suara cowok natural
+   (Microsoft Edge `id-ID-ArdiNeural`; cadangannya Google TTS)
 4. lanjut ngobrol bolak-balik, dan masih inget obrolan sebelumnya selama teleponnya nyambung
 5. kalau penelepon **ngancam atau ngerencanain kekerasan nyata** (penembakan, bom, ngebunuh orang, dll): bot ngucapin kalimat penutup, **nutup telepon**, dan **ngeblokir nomor itu sementara**.
    Sekadar ngebahas berita, film, atau game soal kekerasan **gak** bikin telepon ditutup.
@@ -19,6 +20,8 @@ di nomor bot. Bot chat tetap jalan kayak biasa.
 ## Yang dibutuhin
 - Termux dengan **Go 1.26+**: `pkg install golang` (versi Termux sekarang 1.27)
 - `GROQ_KEY` di `.env` bot (key yang sama dengan `.ai`)
+- Buat suara natural: Python + edge-tts: `pkg install python && pip install edge-tts`
+  (gak wajib: kalau gak ada, bot pakai suara Google)
 - Internet yang lumayan stabil (suara telepon itu realtime)
 
 ## Pasang (Termux)
@@ -27,11 +30,21 @@ di nomor bot. Bot chat tetap jalan kayak biasa.
 cd ~/bot-clip
 mkdir -p wa-call && cd wa-call
 B=https://raw.githubusercontent.com/fotosintesisv2-sys/Broken-city/claude/wa-bot-ui-voice-sticker-xjb3pr/wa-bot/wa-call
-curl -L --compressed -O $B/main.go -O $B/go.mod -O $B/go.sum
-pkg install golang
+curl -L --compressed -O $B/main.go -O $B/tts_edge.go -O $B/edge_tts_helper.py -O $B/go.mod -O $B/go.sum
+pkg install golang python
+pip install edge-tts
 go build -o wa-call .
 ```
 Build pertama bakal download library (puluhan MB) dan makan waktu beberapa menit.
+
+## Nyobain suara (tanpa nelpon)
+
+```bash
+./wa-call -coba-suara "Yo bro. Jelek? Ngaca dulu, heh."
+cp coba-suara.mp3 ~/storage/downloads/
+```
+Buka di File Manager → Download. Kurang berat / kurang cepet? Ubah `CALL_TTS_PITCH` /
+`CALL_TTS_RATE` di `.env`, jalanin perintah di atas lagi, terus `pm2 restart wacall`.
 
 ## Login (sekali aja)
 
@@ -70,10 +83,15 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_ALLOW` | kosong (semua boleh) | Nomor yang boleh nelpon, pisah koma, mis. `81234567890,6285xxx` |
 | `CALL_BLOCK_MIN` | `60` | Lama blokir (menit) buat nomor yang ngomongin kekerasan |
 | `CALL_MAX_MIN` | `10` | Batas panjang satu telepon (menit) |
-| `CALL_GREETING` | `Halo {nama}, ada yang bisa aku bantu?` | Kalimat pembuka. `{nama}` diganti nama penelepon (nama kontak di HP bot, kalau gak ada pakai nama profil WA-nya). Kalau namanya gak ketemu, `{nama}` dibuang: jadi `Halo, ada yang bisa aku bantu?` |
+| `CALL_GREETING` | `Yo {nama}. Ada apa?` | Kalimat pembuka. `{nama}` diganti nama penelepon (nama kontak di HP bot, kalau gak ada pakai nama profil WA-nya). Kalau namanya gak ketemu, `{nama}` dibuang: jadi `Yo. Ada apa?` |
+| `CALL_TTS` | `edge` | `edge` = suara natural Microsoft (butuh `pip install edge-tts`), `google` = suara Google Translate. Kalau Edge gagal, kalimat itu otomatis pakai Google |
+| `CALL_TTS_VOICE` | `id-ID-ArdiNeural` | Suara Edge. Cewek: `id-ID-GadisNeural` |
+| `CALL_TTS_RATE` | `+20%` | Kecepatan ngomong (Edge), mis. `+10%`, `+30%`. Harus ada `+`/`-` dan `%` |
+| `CALL_TTS_PITCH` | `-15Hz` | Berat suara (Edge): makin minus makin ngebass, mis. `-25Hz`. Harus ada `+`/`-` dan `Hz` |
+| `CALL_PYTHON` | `python3` | Perintah Python buat edge-tts |
 | `CALL_GREET_DELAY_MS` | `2000` | Abis diangkat, bot diam dulu segini (milidetik). Kalau penelepon ngomong duluan, langsung dijawab tanpa sapaan. Kalau tetap diam, baru bot nyapa |
 | `CALL_REKAM_DIR` | kosong (mati) | Folder buat nyimpen tiap omongan yang ditangkap bot (`.wav`). Buat ngecek bot dengernya kayak gimana. Ingat hapus lagi, isinya suara orang |
-| `CALL_GAYA` | gaul, kocak, sarkas (dibales sambil ketawa kalau diejek) | Kepribadian bot di telepon, tulis dalam satu baris. Mis. `CALL_GAYA=Gayamu: sopan, kalem, formal.` |
+| `CALL_GAYA` | gigachad: pede, kalem, singkat, sarkas santai kalau diejek | Kepribadian bot di telepon, tulis dalam satu baris. Mis. `CALL_GAYA=Gayamu: sopan, kalem, formal.` |
 | `CALL_REASONING` | `low` | Cuma buat model `gpt-oss`: seberapa banyak AI "mikir" dulu (`low`/`medium`/`high`). Makin tinggi makin pinter tapi makin lama jawab |
 | `CALL_TZ` | `TZ` sistem, kalau kosong `Asia/Jakarta` (WIB) | Zona waktu buat jawab "jam berapa sekarang". WITA: `Asia/Makassar`, WIT: `Asia/Jayapura` |
 | `CALL_LOG` | `warn` | Isi `debug` buat log detail koneksi & audio telepon (buat lapor bug) |
@@ -94,7 +112,8 @@ Abis ngubah `.env`: `pm2 restart wacall`.
   Kalau ternyata kamu lanjut ngomong, proses itu dibuang dan diulang. Efeknya, permintaan ke Groq bisa
   sedikit lebih banyak (Whisper Groq ngitung minimal 10 detik audio per permintaan).
 - Blokir disimpan di memori, jadi ke-reset kalau `wacall` di-restart.
-- Suara bot pakai Google Translate TTS, layanan gak resmi tanpa key.
+- Suara Edge dan Google TTS dua-duanya layanan gak resmi tanpa key. Kalau suara Edge tiba-tiba gagal
+  (log: `⚠️ suara Edge gagal`), coba `pip install -U edge-tts` lalu `pm2 restart wacall`.
 - meowcaller bilang dukungan buat aplikasi WhatsApp yang gak pakai codec MLow masih dikerjain.
   Kalau HP penelepon pakai WhatsApp versi lama, mungkin teleponnya gak jalan.
 
