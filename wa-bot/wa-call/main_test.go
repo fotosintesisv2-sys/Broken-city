@@ -426,7 +426,7 @@ func TestGreetRetriesAfterBlip(t *testing.T) {
 }
 
 func TestPromptEcho(t *testing.T) {
-	p := defaultSTTPrompt
+	p := "Woy, bang! Halo, gimana nih? Gak tau sih, coba dong. Oke, makasih ya."
 	for text, want := range map[string]bool{
 		p:                              true,
 		"Woy, bang! Halo, gimana nih?": true,
@@ -545,5 +545,55 @@ func TestEnvKeepAndGaya(t *testing.T) {
 	chat(context.Background(), config{Gaya: "Gayamu: kalem dan formal."}, "", h)
 	if !strings.Contains(sys, "kalem dan formal") || strings.Contains(sys, "sarkas") {
 		t.Fatalf("CALL_GAYA gak kepakai: %s", sys)
+	}
+}
+
+// HP penelepon berhenti ngirim paket pas dia diam (DTX), jadi WriteFrame gak
+// kepanggil. Akhir omongan harus tetap ketahuan dari jam (tick), bukan nunggu paket.
+func TestEndOfTurnByWallClockWhenPacketsStop(t *testing.T) {
+	oldThink, oldTurn := thinkFn, startTurn
+	defer func() { thinkFn, startTurn = oldThink, oldTurn }()
+	thinkFn = func(s *session, ctx context.Context, pcm []float32) thought { return thought{text: "ok"} }
+	got := make(chan *spec, 1)
+	startTurn = func(s *session, pcm []float32, sp *spec) { got <- sp }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{app: &app{}, ctx: ctx}
+	for i := 0; i < 10; i++ {
+		s.WriteFrame(frame(0.002, 220, i*960))
+	}
+	for i := 10; i < 25; i++ { // ~0,9 dtk ngomong, terus paket BERHENTI
+		s.WriteFrame(frame(0.3, 220, i*960))
+	}
+	s.mu.Lock()
+	last := s.lastLoud
+	s.mu.Unlock()
+
+	s.tick(last.Add(200 * time.Millisecond))
+	s.mu.Lock()
+	if s.spec != nil || !s.inSpeech {
+		s.mu.Unlock()
+		t.Fatal("200 ms diam: belum boleh ngapa-ngapain")
+	}
+	s.mu.Unlock()
+
+	s.tick(last.Add(450 * time.Millisecond))
+	s.mu.Lock()
+	if s.spec == nil {
+		s.mu.Unlock()
+		t.Fatal("450 ms diam (tanpa paket): proses duluan harusnya mulai")
+	}
+	s.mu.Unlock()
+
+	s.tick(last.Add(850 * time.Millisecond))
+	select {
+	case sp := <-got:
+		if sp == nil {
+			t.Fatal("hasil proses duluan harusnya kepakai")
+		}
+		<-sp.done // tunggu goroutine-nya kelar sebelum thinkFn dibalikin
+	case <-time.After(time.Second):
+		t.Fatal("850 ms diam tanpa paket: giliran harusnya selesai")
 	}
 }

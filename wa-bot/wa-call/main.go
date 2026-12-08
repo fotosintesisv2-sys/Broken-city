@@ -288,10 +288,12 @@ func groqErr(resp *http.Response) error {
 	return fmt.Errorf("Groq HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
-// defaultSTTPrompt: contoh gaya ngomong buat Whisper (param "prompt", maks 224 token).
-// Cuma ngarahin gaya & ejaan, biar seruan gaul kayak "woy" gak jadi "uy"/"uh".
-// Kosongin lewat CALL_STT_PROMPT= kalau malah bikin salah.
-const defaultSTTPrompt = "Woy, bang! Halo, gimana nih? Gak tau sih, coba dong. Oke, makasih ya."
+// defaultSTTPrompt: contoh gaya ngomong buat Whisper (param "prompt", maks 224 token),
+// bisa diisi lewat CALL_STT_PROMPT.
+// Default KOSONG: dites di telepon, Whisper malah nyontek kalimat contoh
+// ("Woy... gak tau sih...") jadi "Gak tau sih, gak tau sih" padahal yang
+// diomongin "woy jelek jelek".
+const defaultSTTPrompt = ""
 
 // promptEcho: Whisper kadang "ngulang" isi prompt pas suaranya gak jelas.
 // Dianggap ulangan kalau teksnya potongan panjang (≥ 25 huruf) dari prompt.
@@ -597,7 +599,8 @@ type session struct {
 	silS     int // sampel hening berturut-turut
 	buf      []float32
 	preroll  []float32
-	spec     *spec // proses duluan (STT+AI) yang lagi jalan, kalau ada
+	spec     *spec     // proses duluan (STT+AI) yang lagi jalan, kalau ada
+	lastLoud time.Time // jam terakhir ada suara keras dari penelepon
 	maxTimer *time.Timer
 
 	// statistik buat log diagnosa
@@ -654,6 +657,7 @@ func (s *session) WriteFrame(frame []float32) error {
 		}
 		if loud {
 			s.inSpeech, s.speechS, s.silS = true, n, 0
+			s.lastLoud = time.Now()
 			s.buf = append(s.buf[:0], s.preroll...)
 		}
 		return nil
@@ -662,6 +666,7 @@ func (s *session) WriteFrame(frame []float32) error {
 	if loud {
 		s.speechS += n
 		s.silS = 0
+		s.lastLoud = time.Now()
 		if s.spec != nil { // ternyata masih ngomong: proses duluan dibuang
 			s.spec.cancel()
 			s.spec = nil
@@ -669,8 +674,47 @@ func (s *session) WriteFrame(frame []float32) error {
 	} else {
 		s.silS += n
 	}
-	end := s.silS >= endSilSamp || len(s.buf) >= maxUtterSamp
-	if !end && s.spec == nil && s.silS >= specSilSamp && s.speechS >= minSpeechSmp && s.ctx != nil {
+	s.checkEndLocked(time.Now())
+	return nil
+}
+
+// tick: dipanggil vadLoop tiap 50 ms. Pas penelepon diam, HP-nya berhenti
+// ngirim paket suara (DTX) dan meowcaller gak ngisi celahnya pakai hening,
+// jadi WriteFrame gak kepanggil. Tanpa ini, akhir omongan baru ketahuan pas
+// paket berikutnya nyampe (bisa telat beberapa detik).
+func (s *session) tick(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy || s.ending || !s.inSpeech {
+		return
+	}
+	s.checkEndLocked(now)
+}
+
+func (s *session) vadLoop() {
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-t.C:
+			s.tick(now)
+		}
+	}
+}
+
+// checkEndLocked: cek udah cukup lama diam belum. Lama diam = yang paling
+// panjang antara hitungan sampel hening dan jam beneran sejak suara keras terakhir.
+func (s *session) checkEndLocked(now time.Time) {
+	sil := s.silS
+	if !s.lastLoud.IsZero() {
+		if w := int(now.Sub(s.lastLoud).Seconds() * sr); w > sil {
+			sil = w
+		}
+	}
+	end := sil >= endSilSamp || len(s.buf) >= maxUtterSamp
+	if !end && s.spec == nil && sil >= specSilSamp && s.speechS >= minSpeechSmp && s.ctx != nil {
 		// Udah diam 400 ms: mulai suara→teks & AI sekarang, sambil tetap nunggu
 		// sampai 800 ms buat mastiin dia beneran selesai. Hasilnya cuma dipakai
 		// kalau dia gak lanjut ngomong, jadi gak ada omongan yang kepotong.
@@ -693,7 +737,6 @@ func (s *session) WriteFrame(frame []float32) error {
 			fmt.Printf("[call %s] bunyi pendek %.2fs diabaikan\n", s.who, float64(s.speechS)/sr)
 		}
 	}
-	return nil
 }
 
 func (s *session) Close() error { return nil }
@@ -1095,6 +1138,7 @@ func (a *app) onIncoming(call *meowcaller.Call) {
 		// CALL_GREET_DELAY_MS (default 2 dtk). Kalau dia ngomong duluan, langsung dijawab.
 		s.listen()
 		go s.statLoop()
+		go s.vadLoop()
 		time.AfterFunc(a.cfg.GreetWait, s.greet)
 		t := time.AfterFunc(a.cfg.MaxCall, func() {
 			s.mu.Lock()
