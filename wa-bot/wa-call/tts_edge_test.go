@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,24 +12,32 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/purpshell/meowcaller"
 )
 
 // Modul edge_tts palsu: tes helper + sambungan Go tanpa internet.
-const fakeEdgeTTS = `import os
+const fakeEdgeTTS = `import os, asyncio
 __version__ = "fake-1"
 class Communicate:
     def __init__(self, text, voice, *, rate="+0%", pitch="+0Hz"):
         if text == "GAGAL":
             raise ValueError("ditolak server")
-        self.args = (text, voice, rate, pitch)
-    async def save(self, out):
-        if self.args[0] == "LAMBAT":
-            import asyncio
+        self.text = text
+        with open(os.environ["FAKE_ARGS"], "w") as a:
+            a.write("|".join((text, voice, rate, pitch)))
+    async def stream(self):
+        if self.text == "LAMBAT":
             await asyncio.sleep(3)
-        with open(os.environ["FAKE_MP3"], "rb") as f, open(out, "wb") as o:
-            o.write(f.read())
-        with open(out + ".args", "w") as a:
-            a.write("|".join(self.args))
+        data = open(os.environ["FAKE_MP3"], "rb").read()
+        n = len(data) // 4 + 1
+        for i in range(0, len(data), n):
+            yield {"type": "WordBoundary"}
+            yield {"type": "audio", "data": data[i:i + n]}
+            if self.text == "PUTUS" and i > 0:
+                raise ConnectionError("koneksi putus")
+            if self.text == "PELAN":
+                await asyncio.sleep(0.4)
 `
 
 func needTools(t *testing.T) {
@@ -53,6 +62,7 @@ func fakeEdgeEnv(t *testing.T) string {
 	}
 	t.Setenv("PYTHONPATH", filepath.Join(dir, "mods"))
 	t.Setenv("FAKE_MP3", mp3)
+	t.Setenv("FAKE_ARGS", filepath.Join(dir, "args.txt"))
 	return mp3
 }
 
@@ -75,7 +85,7 @@ func TestEdgeHelperAndSpeakSource(t *testing.T) {
 	if err := e.synth(context.Background(), cfg, `Yo "Budi", heh`, out, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	args, _ := os.ReadFile(out + ".args")
+	args, _ := os.ReadFile(os.Getenv("FAKE_ARGS"))
 	if string(args) != `Yo "Budi", heh|id-ID-ArdiNeural|+20%|-15Hz` {
 		t.Fatalf("argumen ke edge_tts salah: %s", args)
 	}
@@ -235,5 +245,117 @@ func TestEdgeSlowDoesNotBlock(t *testing.T) {
 	src.Close()
 	if googleHits.Load() == before || time.Since(t1) > 200*time.Millisecond {
 		t.Fatalf("pas diistirahatin harusnya langsung Google (%v)", time.Since(t1))
+	}
+}
+
+func readAll(t *testing.T, src interface {
+	ReadFrame() ([]float32, error)
+	Close() error
+}) (samples int, firstAt time.Duration) {
+	t0 := time.Now()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		f, err := src.ReadFrame()
+		if err != nil {
+			src.Close()
+			return
+		}
+		if len(f) > 0 && samples == 0 {
+			firstAt = time.Since(t0)
+		}
+		if len(f) == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		samples += len(f)
+	}
+	t.Fatal("sumber suara gak kelar-kelar")
+	return
+}
+
+// Suara mulai diputer begitu potongan pertama nyampe, gak nunggu semuanya.
+func TestEdgeStreamsBeforeComplete(t *testing.T) {
+	fakeEdgeEnv(t)
+	e := &edgeTTS{py: "python3"}
+	if err := e.start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.stopForTest()
+	old := edgeEng
+	edgeEng = e
+	defer func() { edgeEng = old }()
+	cfg := config{TTS: "edge", TTSVoice: "v", TTSRate: "+0%", TTSPitch: "+0Hz", TTSLang: "id", TTSWait: 3 * time.Second}
+
+	t0 := time.Now()
+	src, err := speakSource(context.Background(), cfg, "PELAN") // 4 potongan, jeda 0,4 dtk
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d > time.Second {
+		t.Fatalf("nunggu suara pertama kelamaan: %v", d)
+	}
+	n, firstAt := readAll(t, src)
+	if firstAt > 900*time.Millisecond {
+		t.Fatalf("audio pertama baru keluar %v (harusnya sebelum file lengkap ~1,2 dtk)", firstAt)
+	}
+	if sec := float64(n) / 16000; sec < 0.45 || sec > 0.8 {
+		t.Fatalf("total audio %.2f dtk, harusnya ~0,6 (gak ada yang ilang)", sec)
+	}
+
+	// Koneksi putus di tengah: yang udah nyampe tetap diputer, terus selesai (gak nyangkut).
+	src, err = speakSource(context.Background(), cfg, "PUTUS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ = readAll(t, src)
+	if n == 0 {
+		t.Fatal("potongan yang udah nyampe harusnya tetap diputer")
+	}
+}
+
+// Decoder streaming gua harus ngasilin suara yang sama kayak MP3File bawaan meowcaller.
+func TestMP3StreamMatchesMeowcaller(t *testing.T) {
+	needTools(t)
+	mp3 := filepath.Join(t.TempDir(), "v.mp3")
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+		"sine=f=330:d=1.2:sample_rate=24000", "-af", "volume=0.5", "-ac", "1", "-b:a", "48k", mp3).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg: %v %s", err, out)
+	}
+	ref, err := meowcaller.MP3File(mp3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a []float32
+	for {
+		f, err := ref.ReadFrame()
+		a = append(a, f...)
+		if err != nil {
+			break
+		}
+	}
+	st := newMP3Stream(mp3)
+	st.finish(nil)
+	var b []float32
+	for i := 0; i < 2000; i++ {
+		f, err := st.ReadFrame()
+		b = append(b, f...)
+		if err != nil {
+			break
+		}
+		if len(f) == 0 {
+			time.Sleep(5 * time.Millisecond) // decoder belum sempat ngisi
+		}
+	}
+	if d := len(a) - len(b); d < -meowcaller.FrameSamples || d > meowcaller.FrameSamples {
+		t.Fatalf("panjang beda: meowcaller %d, stream %d", len(a), len(b))
+	}
+	n := min(len(a), len(b))
+	var num, da, db float64
+	for i := 0; i < n; i++ {
+		num += float64(a[i]) * float64(b[i])
+		da += float64(a[i]) * float64(a[i])
+		db += float64(b[i]) * float64(b[i])
+	}
+	if corr := num / math.Sqrt(da*db); corr < 0.99 {
+		t.Fatalf("suara beda dari decoder meowcaller (korelasi %.3f)", corr)
 	}
 }

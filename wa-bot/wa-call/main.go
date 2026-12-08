@@ -207,7 +207,7 @@ func loadConfig() config {
 		TTSVoice:  envOr("CALL_TTS_VOICE", "id-ID-ArdiNeural"),
 		TTSRate:   envOr("CALL_TTS_RATE", "+20%"),
 		TTSPitch:  envOr("CALL_TTS_PITCH", "-15Hz"),
-		TTSWait:   envMillis("CALL_TTS_TIMEOUT_MS", 3500),
+		TTSWait:   envMillis("CALL_TTS_TIMEOUT_MS", 3000), // nunggu potongan suara PERTAMA
 		Python:    envOr("CALL_PYTHON", "python3"),
 		TZ:        loadTZ(),
 		Reasoning: envOr("CALL_REASONING", "low"),
@@ -565,22 +565,12 @@ func edgeSource(ctx context.Context, cfg config, text string) (meowcaller.AudioS
 		return nil, err
 	}
 	f.Close()
-	q := &seqSource{files: []string{f.Name()}}
-	if err := edgeEng.synth(ctx, cfg, text, f.Name(), cfg.TTSWait); err != nil {
-		q.Close()
-		return nil, err
-	}
-	if st, err := os.Stat(f.Name()); err != nil || st.Size() < 200 {
-		q.Close()
-		return nil, errors.New("hasil suara Edge kosong")
-	}
-	src, err := meowcaller.MP3File(f.Name())
+	st, err := edgeEng.synthStream(ctx, cfg, text, f.Name(), cfg.TTSWait)
 	if err != nil {
-		q.Close()
+		os.Remove(f.Name())
 		return nil, err
 	}
-	q.srcs = []meowcaller.AudioSource{src}
-	return q, nil
+	return &seqSource{srcs: []meowcaller.AudioSource{st}, files: []string{f.Name()}}, nil
 }
 
 func googleSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {

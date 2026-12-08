@@ -53,8 +53,12 @@ type edgeReply struct {
 	ID      int64  `json:"id"`
 	Ready   *bool  `json:"ready"`
 	Version string `json:"version"`
+	First   bool   `json:"first"` // potongan suara pertama udah ada di file
+	Ms      int    `json:"ms"`
 	OK      bool   `json:"ok"`
 	Error   string `json:"error"`
+	MsFirst *int   `json:"ms_first"`
+	MsTotal int    `json:"ms_total"`
 }
 
 // start: jalanin helper dan tunggu sampai siap (dipanggil sekali pas program mulai).
@@ -107,10 +111,15 @@ func (e *edgeTTS) spawn() (*edgeProc, string, error) {
 			}
 			e.mu.Lock()
 			ch := e.pending[r.ID]
-			delete(e.pending, r.ID)
+			if !r.First { // jawaban terakhir buat permintaan ini
+				delete(e.pending, r.ID)
+			}
 			e.mu.Unlock()
 			if ch != nil {
-				ch <- r // buffer 1; kalau yang minta udah nyerah, gak ada yang nunggu
+				select {
+				case ch <- r: // buffer 2 (first + akhir)
+				default:
+				}
 			}
 		}
 		close(p.dead)
@@ -154,9 +163,9 @@ func (e *edgeTTS) restartLocked() {
 	}()
 }
 
-// synth: ubah teks jadi MP3 di path out, maksimal nunggu timeout. Kalau
-// kelamaan, permintaannya ditinggal (helper tetap hidup buat kalimat berikutnya).
-func (e *edgeTTS) synth(ctx context.Context, cfg config, text, out string, timeout time.Duration) error {
+// send: kirim permintaan ke helper. Balikin channel jawaban + fungsi buat
+// ninggalin permintaan (jawaban telat dibuang, file-nya dihapus belakangan).
+func (e *edgeTTS) send(cfg config, text, out string, stream bool) (*edgeProc, chan edgeReply, func(), error) {
 	e.mu.Lock()
 	p := e.proc
 	if p != nil {
@@ -169,21 +178,21 @@ func (e *edgeTTS) synth(ctx context.Context, cfg config, text, out string, timeo
 	if p == nil {
 		e.restartLocked()
 		e.mu.Unlock()
-		return errors.New("helper edge-tts lagi dinyalain ulang")
+		return nil, nil, nil, errors.New("helper edge-tts lagi dinyalain ulang")
 	}
 	e.nextID++
 	id := e.nextID
-	ch := make(chan edgeReply, 1)
+	ch := make(chan edgeReply, 2)
 	if e.pending == nil {
 		e.pending = map[int64]chan edgeReply{}
 	}
 	e.pending[id] = ch
 	req, _ := json.Marshal(map[string]any{
-		"id": id, "text": text, "voice": cfg.TTSVoice, "rate": cfg.TTSRate, "pitch": cfg.TTSPitch, "out": out,
+		"id": id, "text": text, "voice": cfg.TTSVoice, "rate": cfg.TTSRate, "pitch": cfg.TTSPitch,
+		"out": out, "stream": stream,
 	})
 	_, werr := p.in.Write(append(req, '\n'))
 	e.mu.Unlock()
-
 	forget := func() {
 		e.mu.Lock()
 		delete(e.pending, id)
@@ -193,26 +202,92 @@ func (e *edgeTTS) synth(ctx context.Context, cfg config, text, out string, timeo
 	}
 	if werr != nil {
 		forget()
-		return werr
+		return nil, nil, nil, werr
+	}
+	return p, ch, forget, nil
+}
+
+// synth: ubah teks jadi MP3 utuh di path out (buat -coba-suara).
+func (e *edgeTTS) synth(ctx context.Context, cfg config, text, out string, timeout time.Duration) error {
+	p, ch, forget, err := e.send(cfg, text, out, false)
+	if err != nil {
+		return err
 	}
 	t := time.NewTimer(timeout)
 	defer t.Stop()
-	select {
-	case r := <-ch:
-		if !r.OK {
-			return errors.New(r.Error)
+	for {
+		select {
+		case r := <-ch:
+			if r.First {
+				continue
+			}
+			if !r.OK {
+				return errors.New(r.Error)
+			}
+			return nil
+		case <-p.dead:
+			forget()
+			return errors.New("helper edge-tts mati")
+		case <-t.C:
+			forget()
+			return fmt.Errorf("kelamaan (lebih dari %.1f dtk)", timeout.Seconds())
+		case <-ctx.Done():
+			forget()
+			return ctx.Err()
 		}
-		return nil
+	}
+}
+
+// synthStream: minta suara dan balikin sumber suara begitu potongan pertama
+// nyampe (maksimal nunggu firstWait). Sisanya diputer sambil nyusul.
+func (e *edgeTTS) synthStream(ctx context.Context, cfg config, text, out string, firstWait time.Duration) (*mp3Stream, error) {
+	p, ch, forget, err := e.send(cfg, text, out, true)
+	if err != nil {
+		return nil, err
+	}
+	t := time.NewTimer(firstWait)
+	defer t.Stop()
+	var r edgeReply
+	select {
+	case r = <-ch:
 	case <-p.dead:
 		forget()
-		return errors.New("helper edge-tts mati")
+		return nil, errors.New("helper edge-tts mati")
 	case <-t.C:
 		forget()
-		return fmt.Errorf("kelamaan (lebih dari %.1f dtk)", timeout.Seconds())
+		return nil, fmt.Errorf("kelamaan (suara pertama lebih dari %.1f dtk)", firstWait.Seconds())
 	case <-ctx.Done():
 		forget()
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
+	if !r.First {
+		if !r.OK {
+			return nil, errors.New(r.Error)
+		}
+		// udah kelar semua sebelum sempat ngabarin potongan pertama
+		st := newMP3Stream(out)
+		st.finish(nil)
+		return st, nil
+	}
+	st := newMP3Stream(out)
+	go func() {
+		select {
+		case fin := <-ch:
+			if !fin.OK {
+				fmt.Printf("⚠️ suara Edge kepotong: %s\n", fin.Error)
+				st.finish(errors.New(fin.Error))
+				return
+			}
+			fmt.Printf("🔊 Edge: suara pertama %.1f dtk, kelar %.1f dtk\n", float64(r.Ms)/1000, float64(fin.MsTotal)/1000)
+			st.finish(nil)
+		case <-p.dead:
+			st.finish(errors.New("helper edge-tts mati"))
+		case <-time.After(60 * time.Second):
+			forget()
+			st.finish(errors.New("suara Edge gak kelar-kelar"))
+		}
+	}()
+	return st, nil
 }
 
 // usable: false kalau Edge lagi diistirahatin karena sering gagal.

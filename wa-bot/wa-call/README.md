@@ -30,7 +30,7 @@ di nomor bot. Bot chat tetap jalan kayak biasa.
 cd ~/bot-clip
 mkdir -p wa-call && cd wa-call
 B=https://raw.githubusercontent.com/fotosintesisv2-sys/Broken-city/claude/wa-bot-ui-voice-sticker-xjb3pr/wa-bot/wa-call
-curl -L --compressed -O $B/main.go -O $B/tts_edge.go -O $B/edge_tts_helper.py -O $B/go.mod -O $B/go.sum
+curl -L --compressed -O $B/main.go -O $B/tts_edge.go -O $B/mp3stream.go -O $B/edge_tts_helper.py -O $B/go.mod -O $B/go.sum
 pkg install golang python
 pip install edge-tts
 go build -o wa-call .
@@ -88,7 +88,7 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_TTS_VOICE` | `id-ID-ArdiNeural` | Suara Edge. Cewek: `id-ID-GadisNeural` |
 | `CALL_TTS_RATE` | `+20%` | Kecepatan ngomong (Edge), mis. `+10%`, `+30%`. Harus ada `+`/`-` dan `%` |
 | `CALL_TTS_PITCH` | `-15Hz` | Berat suara (Edge): makin minus makin ngebass, mis. `-25Hz`. Harus ada `+`/`-` dan `Hz` |
-| `CALL_TTS_TIMEOUT_MS` | `3500` | Maksimal nunggu suara Edge (ms). Lewat dari itu, kalimat itu pakai Google. Gagal 2x berturut-turut → 5 menit pakai Google dulu |
+| `CALL_TTS_TIMEOUT_MS` | `3000` | Maksimal nunggu potongan suara Edge PERTAMA (ms). Suara langsung diputer begitu potongan pertama nyampe, sisanya nyusul. Lewat dari batas ini, kalimat itu pakai Google. Gagal 2x berturut-turut → 5 menit pakai Google dulu |
 | `CALL_PYTHON` | `python3` | Perintah Python buat edge-tts |
 | `CALL_GREET_DELAY_MS` | `2000` | Abis diangkat, bot diam dulu segini (milidetik). Kalau penelepon ngomong duluan, langsung dijawab tanpa sapaan. Kalau tetap diam, baru bot nyapa |
 | `CALL_REKAM_DIR` | kosong (mati) | Folder buat nyimpen tiap omongan yang ditangkap bot (`.wav`). Buat ngecek bot dengernya kayak gimana. Ingat hapus lagi, isinya suara orang |
