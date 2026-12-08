@@ -135,6 +135,9 @@ func TestHearOneModelFailsOrSlow(t *testing.T) {
 	if err != nil || h.text != "cepet" {
 		t.Fatalf("lambat → %+v, %v", h, err)
 	}
+	if h.dur <= 0 {
+		t.Fatalf("lama proses gak kecatat: %v", h.dur)
+	}
 	if d := time.Since(t0); d > sttExtraWait+time.Second {
 		t.Fatalf("nunggu kelamaan: %v", d)
 	}

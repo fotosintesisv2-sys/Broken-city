@@ -77,8 +77,10 @@ func shortModel(m string) string {
 	return m
 }
 
-func whisperOnce(ctx context.Context, cfg config, model string, pcm []float32) sttRes {
-	r := sttRes{model: model}
+// whisperOnce: r dinamain di signature biar defer bisa ngisi lama prosesnya
+// ke nilai yang dibalikin (bug sebelumnya: log selalu "0.0 dtk").
+func whisperOnce(ctx context.Context, cfg config, model string, pcm []float32) (r sttRes) {
+	r.model = model
 	t0 := time.Now()
 	defer func() { r.dur = time.Since(t0) }()
 	var body bytes.Buffer
