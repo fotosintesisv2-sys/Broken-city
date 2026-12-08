@@ -77,6 +77,12 @@ type config struct {
 	Python    string
 	TZ        *time.Location
 	Reasoning string
+	// suara→teks pakai Gemini (stt_gemini.go)
+	STT            string // "gemini" atau "groq"
+	GeminiKey      string
+	GeminiSTTModel string
+	STTKata        []string
+	STTWait        time.Duration
 }
 
 // loadEnv baca file KEY=VALUE (format .env bot). Variabel yang sudah ada di
@@ -211,7 +217,18 @@ func loadConfig() config {
 		Python:    envOr("CALL_PYTHON", "python3"),
 		TZ:        loadTZ(),
 		Reasoning: envOr("CALL_REASONING", "low"),
+
+		GeminiKey:      envOr("GEMINI_API_KEY", ""),
+		GeminiSTTModel: envOr("CALL_GEMINI_STT_MODEL", "gemini-3.5-transcribe"),
+		STTKata:        splitKata(envKeep("CALL_STT_KATA", defaultSTTKata)),
+		STTWait:        envMillis("CALL_STT_TIMEOUT_MS", 4000),
 	}
+	// Ada GEMINI_API_KEY → dengerin pakai Gemini, kecuali CALL_STT=groq.
+	c.STT = "groq"
+	if c.GeminiKey != "" {
+		c.STT = "gemini"
+	}
+	c.STT = strings.ToLower(envOr("CALL_STT", c.STT))
 	for _, n := range strings.Split(envOr("CALL_ALLOW", ""), ",") {
 		if n = normNum(n); n != "" {
 			c.Allow[n] = true
@@ -824,6 +841,7 @@ var startTurn = func(s *session, pcm []float32, sp *spec) { s.turn(pcm, sp) }
 // thought: hasil suara→teks + AI. Belum nyentuh history, jadi aman dibuang.
 type thought struct {
 	text   string
+	sttBy  string // "Gemini" / "Whisper"
 	sttDur time.Duration
 	reply  aiReply
 	aiDur  time.Duration
@@ -856,7 +874,7 @@ func (s *session) startSpec(pcm []float32) *spec {
 func (s *session) think(ctx context.Context, pcm []float32) thought {
 	var t thought
 	t0 := time.Now()
-	t.text, t.sttErr = transcribe(ctx, s.app.cfg, pcm)
+	t.text, t.sttBy, t.sttErr = hear(ctx, s.app.cfg, pcm, nameHints(s.name))
 	t.sttDur = time.Since(t0)
 	if t.sttErr != nil {
 		return t
@@ -1060,7 +1078,7 @@ func (s *session) turn(pcm []float32, sp *spec) {
 		s.listen()
 		return
 	}
-	fmt.Printf("[call %s] 🗣 (%.1f dtk) %s\n", s.who, t.sttDur.Seconds(), t.text)
+	fmt.Printf("[call %s] 🗣 (%s %.1f dtk) %s\n", s.who, t.sttBy, t.sttDur.Seconds(), t.text)
 	s.mu.Lock()
 	s.history = append(s.history, chatMsg{Role: "user", Content: t.text})
 	s.mu.Unlock()
@@ -1295,6 +1313,7 @@ func main() {
 	pair := flag.String("pair", "", "login pakai kode pairing: nomor bot, mis. 628123456789")
 	envFile := flag.String("env", "", "path file .env (default: .env lalu ../.env)")
 	coba := flag.String("coba-suara", "", `bikin coba-suara.mp3 dari teks ini pakai pengaturan suara sekarang, terus keluar`)
+	cobaD := flag.String("coba-dengar", "", `tes suara→teks: isi teks (dibikinin suaranya) atau path rekaman .wav, terus keluar`)
 	flag.Parse()
 
 	fixDNS()
@@ -1303,7 +1322,17 @@ func main() {
 	if used != "" {
 		fmt.Println("📄 pakai config:", used)
 	}
-	fmt.Printf("🎙 suara→teks: %s | 🧠 AI: %s\n", cfg.STTModel, cfg.ChatModel)
+	if cfg.STT == "gemini" && cfg.GeminiKey != "" {
+		fmt.Printf("🎙 suara→teks: Gemini %s (cadangan: Groq %s) | 🧠 AI: %s\n", cfg.GeminiSTTModel, cfg.STTModel, cfg.ChatModel)
+	} else {
+		if cfg.STT == "gemini" {
+			fmt.Println("⚠️ CALL_STT=gemini tapi GEMINI_API_KEY kosong → dengerin pakai Whisper Groq")
+		}
+		fmt.Printf("🎙 suara→teks: Groq %s | 🧠 AI: %s\n", cfg.STTModel, cfg.ChatModel)
+	}
+	if *cobaD != "" {
+		os.Exit(cobaDengar(cfg, *cobaD))
+	}
 	if cfg.TTS == "edge" {
 		e := &edgeTTS{py: cfg.Python}
 		if err := e.start(); err != nil {

@@ -20,6 +20,8 @@ di nomor bot. Bot chat tetap jalan kayak biasa.
 ## Yang dibutuhin
 - Termux dengan **Go 1.26+**: `pkg install golang` (versi Termux sekarang 1.27)
 - `GROQ_KEY` di `.env` bot (key yang sama dengan `.ai`)
+- Biar telinganya lebih tajam (disaranin): `GEMINI_API_KEY` dari aistudio.google.com (menu "Get API key",
+  gratis, tanpa kartu kredit). Tanpa ini bot dengerin pakai Whisper Groq
 - Buat suara natural: Python + edge-tts: `pkg install python && pip install edge-tts`
   (gak wajib: kalau gak ada, bot pakai suara Google)
 - Internet yang lumayan stabil (suara telepon itu realtime)
@@ -30,12 +32,20 @@ di nomor bot. Bot chat tetap jalan kayak biasa.
 cd ~/bot-clip
 mkdir -p wa-call && cd wa-call
 B=https://raw.githubusercontent.com/fotosintesisv2-sys/Broken-city/claude/wa-bot-ui-voice-sticker-xjb3pr/wa-bot/wa-call
-curl -L --compressed -O $B/main.go -O $B/tts_edge.go -O $B/mp3stream.go -O $B/edge_tts_helper.py -O $B/go.mod -O $B/go.sum
+curl -L --compressed -O $B/main.go -O $B/tts_edge.go -O $B/mp3stream.go -O $B/stt_gemini.go -O $B/edge_tts_helper.py -O $B/go.mod -O $B/go.sum
 pkg install golang python
 pip install edge-tts
 go build -o wa-call .
 ```
 Build pertama bakal download library (puluhan MB) dan makan waktu beberapa menit.
+
+## Nyobain telinga bot (tanpa nelpon)
+
+```bash
+./wa-call -coba-dengar "Woy jelek jelek, satu tambah satu berapa?"
+./wa-call -coba-dengar rekaman/20261208-101500_44800.wav   # rekaman asli (CALL_REKAM_DIR)
+```
+Keluar hasil dengar Gemini dan Whisper Groq buat suara yang sama, jadi kelihatan mana yang lebih bener.
 
 ## Nyobain suara (tanpa nelpon)
 
@@ -97,6 +107,11 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_TZ` | `TZ` sistem, kalau kosong `Asia/Jakarta` (WIB) | Zona waktu buat jawab "jam berapa sekarang". WITA: `Asia/Makassar`, WIT: `Asia/Jayapura` |
 | `CALL_LOG` | `warn` | Isi `debug` buat log detail koneksi & audio telepon (buat lapor bug) |
 | `CALL_MODEL` | sama dengan `GROQ_MODEL` | Model AI buat telepon. Mau lebih cepet: `openai/gpt-oss-20b` |
+| `GEMINI_API_KEY` | kosong | Key Google AI Studio. Diisi → bot dengerin pakai Gemini (lebih ngerti bahasa Indonesia & gaul), Whisper Groq jadi cadangan. Catatan: di jatah gratis, Google boleh pakai datanya buat ngembangin produk |
+| `CALL_STT` | `gemini` kalau ada `GEMINI_API_KEY`, selain itu `groq` | Paksa pilih telinga: `gemini` / `groq` |
+| `CALL_GEMINI_STT_MODEL` | `gemini-3.5-transcribe` | Model Gemini buat suara→teks |
+| `CALL_STT_KATA` | woy, jelek, anjir, bro, gue, lu, ... | Daftar kata (pisah koma) yang sering salah didengerin, biar Gemini lebih kena. Nama penelepon otomatis ikut. Isi kosong = mati |
+| `CALL_STT_TIMEOUT_MS` | `4000` | Maksimal nunggu Gemini (ms). Lewat / error → kalimat itu pakai Whisper Groq. Gagal 2x berturut-turut → 1 menit pakai Whisper |
 | `CALL_STT_MODEL` | `whisper-large-v3-turbo` | Model Groq buat ngubah suara jadi teks. Alternatif: `whisper-large-v3` (lebih lambat; di rekaman telepon yang dites gak lebih akurat) |
 | `CALL_STT_PROMPT` | kosong (mati) | Contoh gaya ngomong buat Whisper. Hati-hati: Whisper bisa nyontek kalimat contohnya mentah-mentah (pernah: "woy jelek" jadi "gak tau sih"), makanya defaultnya mati |
 | `CALL_WA_VERSION` | otomatis (versi terbaru) | Patok versi WhatsApp Web manual kalau muncul `Client outdated (405)`, mis. `2.3000.1057874394` |
