@@ -548,6 +548,9 @@ func TestEnvKeepAndGaya(t *testing.T) {
 	defer func() { groqBase = old }()
 	h := []chatMsg{{Role: "user", Content: "x"}}
 	chat(context.Background(), config{}, "", h)
+	if !strings.Contains(sys, `"jilet" itu aslinya "jelek"`) || !strings.Contains(sys, "Jangan pernah nutup gara-gara kata hasil TEBAKANMU") {
+		t.Fatalf("aturan nebak salah dengar gak ada di prompt: %s", sys)
+	}
 	if !strings.Contains(sys, "sarkas") || strings.Contains(sys, "{gaya}") {
 		t.Fatalf("gaya default gak masuk: %s", sys)
 	}
