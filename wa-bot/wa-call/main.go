@@ -548,7 +548,8 @@ type session struct {
 	mu       sync.Mutex
 	busy     bool // lagi proses / lagi ngomong → suara penelepon diabaikan
 	ending   bool
-	greeted  bool
+	greeted  bool // urusan sapaan pembuka udah beres (disapa, atau penelepon ngomong duluan)
+	saidHi   bool // bot beneran udah ngucapin sapaan (dari greet() atau jawaban pertama AI)
 	history  []chatMsg
 	noise    float64
 	inSpeech bool
@@ -715,11 +716,19 @@ func (s *session) listen() {
 // greet: sapaan pembuka, cuma kalau penelepon belum ngomong duluan.
 func (s *session) greet() {
 	s.mu.Lock()
-	if s.greeted || s.busy || s.inSpeech || s.ending {
+	if s.greeted || s.ending {
 		s.mu.Unlock()
 		return
 	}
+	if s.busy || s.inSpeech {
+		// Penelepon lagi bersuara: tunggu bentar. Kalau ternyata omongan beneran,
+		// AI yang nyapa di jawaban pertamanya; kalau cuma bunyi pendek, sapaan tetap diucapin.
+		s.mu.Unlock()
+		time.AfterFunc(700*time.Millisecond, s.greet)
+		return
+	}
 	s.greeted = true
+	s.saidHi = true
 	s.busy = true
 	s.mu.Unlock()
 	text := greetingText(s.app.cfg.Greeting, s.name)
@@ -759,8 +768,18 @@ func (s *session) systemExtra() string {
 	if tz == nil {
 		tz = time.UTC
 	}
-	x := "Waktu sekarang: " + waktuID(time.Now().In(tz)) + ". Kalau ditanya jam/tanggal/hari, pakai ini; jangan ngarang.\n" +
-		"Kamu udah nyapa di awal telepon, jadi jangan buka jawaban pakai \"halo\" lagi.\n"
+	s.mu.Lock()
+	saidHi := s.saidHi
+	s.mu.Unlock()
+	x := "Waktu sekarang: " + waktuID(time.Now().In(tz)) + ". Kalau ditanya jam/tanggal/hari, pakai ini; jangan ngarang.\n"
+	switch {
+	case saidHi:
+		x += "Kamu udah nyapa di awal telepon, jadi jangan buka jawaban pakai \"halo\" lagi.\n"
+	case s.name != "":
+		x += "Kamu BELUM nyapa: buka jawaban ini dengan \"Halo " + s.name + ",\" lalu langsung jawab.\n"
+	default:
+		x += "Kamu BELUM nyapa: buka jawaban ini dengan \"Halo,\" lalu langsung jawab.\n"
+	}
 	if s.name == "" {
 		return x + "Nama penelepon gak diketahui."
 	}
@@ -813,6 +832,7 @@ func (s *session) turn(pcm []float32) {
 	fmt.Printf("[call %s] 🤖 (%.1f dtk) %s%s\n", s.who, time.Since(t0).Seconds(), r.Jawaban, map[bool]string{true: "  [TUTUP]", false: ""}[r.Tutup])
 	s.mu.Lock()
 	s.history = append(s.history, chatMsg{Role: "assistant", Content: r.Jawaban})
+	s.saidHi = true
 	s.mu.Unlock()
 
 	if r.Tutup {

@@ -396,3 +396,28 @@ func TestSpeakSourceParallelOrder(t *testing.T) {
 		t.Fatalf("unduh TTS masih satu-satu? %v", d)
 	}
 }
+
+// Sapaan: kalau pas waktunya penelepon lagi bersuara tapi cuma bunyi pendek,
+// sapaan tetap diucapin belakangan (dulu: kelewat selamanya → bot diam aja).
+func TestGreetRetriesAfterBlip(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{app: &app{cfg: config{Greeting: "Halo {nama}"}}, ctx: ctx, inSpeech: true, name: "Budi"}
+	s.greet()
+	s.mu.Lock()
+	if s.greeted || s.saidHi {
+		t.Fatal("pas penelepon bersuara, sapaan harus ditunda, bukan ditandai beres")
+	}
+	s.inSpeech = false
+	s.ending = true // biar retry-nya gak beneran manggil TTS di tes
+	s.mu.Unlock()
+	if !strings.Contains(s.systemExtra(), `BELUM nyapa: buka jawaban ini dengan "Halo Budi,"`) {
+		t.Fatalf("AI harus disuruh nyapa kalau belum: %s", s.systemExtra())
+	}
+	s.mu.Lock()
+	s.saidHi = true
+	s.mu.Unlock()
+	if !strings.Contains(s.systemExtra(), "jangan buka jawaban pakai") {
+		t.Fatal("abis nyapa, AI harus dilarang halo lagi")
+	}
+}
