@@ -168,17 +168,26 @@ class Keep:
         )
         await ws.send_str(ssml_headers_plus_data(connect_id(), date_to_string(), mkssml(tc, text)))
         got = False
+        paths = []  # pesan teks dari Microsoft, buat log kalau gagal
+
+        def seen():
+            return f"{time.monotonic() - t0:.1f} dtk, dapet: {', '.join(paths) or 'gak ada'}"
+
+        t0 = time.monotonic()
         while True:
             try:
                 msg = await ws.receive(timeout=NEXT_WAIT if got else first_wait)
             except asyncio.TimeoutError:
                 if got:
-                    raise ConnectionError("suara berhenti di tengah")
-                raise Gone("gak ada jawaban")
+                    raise ConnectionError(f"suara berhenti di tengah ({seen()})")
+                raise Gone(f"gak ada suara ({seen()})")
             if msg.type == aiohttp.WSMsgType.TEXT:
                 enc = msg.data.encode("utf-8")
                 params, _ = get_headers_and_data(enc, enc.find(b"\r\n\r\n"))
-                if params.get(b"Path") == b"turn.end":
+                path = params.get(b"Path", b"?").decode("utf-8", "replace")
+                if path != "audio.metadata":
+                    paths.append(path)
+                if path == "turn.end":
                     break
             elif msg.type == aiohttp.WSMsgType.BINARY:
                 if len(msg.data) < 2:
@@ -194,11 +203,11 @@ class Keep:
                         got = True
                         on_audio()
             elif got:
-                raise ConnectionError("koneksi ketutup di tengah suara")
+                raise ConnectionError(f"koneksi ketutup di tengah suara ({seen()})")
             else:
-                raise Gone(f"koneksi ketutup ({msg.type.name})")
+                raise Gone(f"koneksi ketutup {msg.type.name} ({seen()})")
         if not got:
-            raise Gone("gak ada suara")
+            raise Gone(f"selesai tanpa suara ({seen()})")
         self.turns += 1
         self.last = time.monotonic()
 
@@ -223,6 +232,7 @@ class Keep:
                 return "pakai-ulang" if reused else "sambung"
             except Gone as e:
                 await self.close()
+                log(f"{'koneksi lama' if reused else 'koneksi baru'}: {e}")
                 if not reused:
                     log(f"koneksi tetap gagal ({e}), pakai cara biasa")
                     return None

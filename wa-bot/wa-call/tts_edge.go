@@ -26,8 +26,8 @@ var edgeHelperPy []byte
 var edgeEng *edgeTTS
 
 const (
-	edgeMaxFails = 2               // gagal/kelamaan berturut-turut segini...
-	edgeOffFor   = 5 * time.Minute // ...Edge diistirahatin segini, pakai Google dulu
+	edgeMaxFails = 2           // gagal/kelamaan berturut-turut segini...
+	edgeOffFor   = time.Minute // ...Edge diistirahatin segini, pakai Google dulu
 )
 
 type edgeTTS struct {
@@ -224,8 +224,9 @@ func (e *edgeTTS) synth(ctx context.Context, cfg config, text, out string, timeo
 				continue
 			}
 			if !r.OK {
-				return errors.New(r.Error)
+				return fmt.Errorf("%s (%.1f dtk, koneksi: %s)", r.Error, float64(r.MsTotal)/1000, modeName(r.Mode))
 			}
+			fmt.Printf("🔊 Edge: kelar %.1f dtk (koneksi: %s)\n", float64(r.MsTotal)/1000, modeName(r.Mode))
 			return nil
 		case <-p.dead:
 			forget()
@@ -256,7 +257,7 @@ func (e *edgeTTS) synthStream(ctx context.Context, cfg config, text, out string,
 		forget()
 		return nil, errors.New("helper edge-tts mati")
 	case <-t.C:
-		forget()
+		go e.lateResult(p, ch, forget)
 		return nil, fmt.Errorf("kelamaan (suara pertama lebih dari %.1f dtk)", firstWait.Seconds())
 	case <-ctx.Done():
 		forget()
@@ -290,6 +291,38 @@ func (e *edgeTTS) synthStream(ctx context.Context, cfg config, text, out string,
 		}
 	}()
 	return st, nil
+}
+
+// lateResult: Edge kelamaan dan kalimatnya udah diganti Google, tapi hasil
+// akhirnya tetap dicatat biar ketahuan Edge-nya gagal atau cuma lambat.
+func (e *edgeTTS) lateResult(p *edgeProc, ch chan edgeReply, forget func()) {
+	defer forget()
+	t := time.NewTimer(90 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case r := <-ch:
+			if r.First {
+				continue
+			}
+			if r.OK {
+				first := "-"
+				if r.MsFirst != nil {
+					first = fmt.Sprintf("%.1f", float64(*r.MsFirst)/1000)
+				}
+				fmt.Printf("🐢 Edge telat (udah diganti Google): suara pertama %s dtk, kelar %.1f dtk (koneksi: %s)\n",
+					first, float64(r.MsTotal)/1000, modeName(r.Mode))
+			} else {
+				fmt.Printf("🐢 Edge telat lalu gagal (%.1f dtk, koneksi: %s): %s\n", float64(r.MsTotal)/1000, modeName(r.Mode), r.Error)
+			}
+			return
+		case <-p.dead:
+			return
+		case <-t.C:
+			fmt.Println("🐢 Edge gak ngasih hasil sama sekali dalam 90 dtk")
+			return
+		}
+	}
 }
 
 func modeName(m string) string {
