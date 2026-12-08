@@ -606,3 +606,31 @@ func TestEndOfTurnByWallClockWhenPacketsStop(t *testing.T) {
 		t.Fatal("850 ms diam tanpa paket: giliran harusnya selesai")
 	}
 }
+
+// Omongan yang mulai pas bot masih sibuk: awalnya (300 ms terakhir) ikut kebawa.
+func TestPrerollKeptWhileBusy(t *testing.T) {
+	got := make(chan []float32, 1)
+	old := startTurn
+	startTurn = func(s *session, pcm []float32, sp *spec) { got <- pcm }
+	defer func() { startTurn = old }()
+	s := &session{busy: true}
+	for i := 0; i < 10; i++ { // penelepon udah mulai "uuuu" pas bot masih ngomong
+		s.WriteFrame(frame(0.3, 220, i*960))
+	}
+	s.listen()
+	for i := 10; i < 30; i++ {
+		s.WriteFrame(frame(0.3, 220, i*960))
+	}
+	for i := 30; i < 50; i++ {
+		s.WriteFrame(frame(0.002, 220, i*960))
+	}
+	select {
+	case pcm := <-got:
+		// preroll 0,3 + ngomong 1,2 + ekor hening 0,8 = 2,3 dtk (tanpa preroll: ~2,0)
+		if sec := float64(len(pcm)) / meowcaller.SampleRate; sec < 2.2 {
+			t.Fatalf("awal omongan kepotong: cuma %.2f dtk", sec)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("giliran gak kepicu")
+	}
+}

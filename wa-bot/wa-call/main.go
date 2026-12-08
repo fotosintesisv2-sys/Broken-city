@@ -184,9 +184,9 @@ func loadConfig() config {
 	c := config{
 		GroqKey:   envOr("GROQ_KEY", ""),
 		ChatModel: envOr("CALL_MODEL", envOr("GROQ_MODEL", "openai/gpt-oss-120b")),
-		// large-v3 (bukan turbo): di telepon, turbo salah denger "jelek" jadi "jilet".
-		// Groq nyebut large-v3 buat yang butuh akurat; lebih lambatnya ketutup proses duluan.
-		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3"),
+		// turbo: dites ke rekaman telepon asli, large-v3 gak lebih bener (malah
+		// "jelik" di satu percobaan), sedangkan turbo lebih cepet.
+		STTModel:  envOr("CALL_STT_MODEL", "whisper-large-v3-turbo"),
 		STTPrompt: envKeep("CALL_STT_PROMPT", defaultSTTPrompt),
 		Gaya:      os.Getenv("CALL_GAYA"),
 		Allow:     map[string]bool{},
@@ -637,7 +637,17 @@ func (s *session) WriteFrame(frame []float32) error {
 	s.stFrames++
 	s.stSum += e
 	s.stMax = math.Max(s.stMax, e)
-	if s.busy || s.ending {
+	if s.ending {
+		return nil
+	}
+	if s.busy {
+		// Bot lagi mikir/ngomong: suara gak diproses, tapi 300 ms terakhir tetap
+		// disimpan. Jadi kalau penelepon udah mulai ngomong pas bot baru kelar,
+		// awal omongannya (mis. "uuuu") gak kepotong.
+		s.preroll = append(s.preroll, frame...)
+		if len(s.preroll) > preRollSamp {
+			s.preroll = s.preroll[len(s.preroll)-preRollSamp:]
+		}
 		return nil
 	}
 	if s.noise == 0 {
@@ -869,7 +879,6 @@ func (s *session) listen() {
 	s.busy = false
 	s.inSpeech = false
 	s.buf = s.buf[:0]
-	s.preroll = s.preroll[:0]
 	s.mu.Unlock()
 	fmt.Printf("[call %s] 👂 dengerin...\n", s.who)
 }
