@@ -346,3 +346,53 @@ func TestWaktuID(t *testing.T) {
 		t.Fatalf("default harusnya Asia/Jakarta, dapet %s", l)
 	}
 }
+
+// gpt-oss dapet reasoning_effort + include_reasoning=false; model lain enggak
+// (param itu bikin error 400 di model yang gak dukung).
+func TestChatReasoningParams(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = nil
+		json.NewDecoder(r.Body).Decode(&got)
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": `{"tutup":false,"jawaban":"ok"}`}}}})
+	}))
+	defer srv.Close()
+	old := groqBase
+	groqBase = srv.URL
+	defer func() { groqBase = old }()
+	h := []chatMsg{{Role: "user", Content: "x"}}
+	chat(context.Background(), config{ChatModel: "openai/gpt-oss-120b", Reasoning: "low"}, "", h)
+	if got["reasoning_effort"] != "low" || got["include_reasoning"] != false {
+		t.Fatalf("gpt-oss: %v", got)
+	}
+	chat(context.Background(), config{ChatModel: "llama-3.3-70b-versatile", Reasoning: "low"}, "", h)
+	if _, ok := got["reasoning_effort"]; ok {
+		t.Fatalf("llama gak boleh dapet reasoning_effort: %v", got)
+	}
+	if _, ok := got["include_reasoning"]; ok {
+		t.Fatalf("llama gak boleh dapet include_reasoning: %v", got)
+	}
+}
+
+// Potongan TTS diunduh barengan tapi urutannya tetap.
+func TestSpeakSourceParallelOrder(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond) // tiap potongan 150 ms
+		w.Write(make([]byte, 300))
+	}))
+	defer srv.Close()
+	old := ttsBase
+	ttsBase = srv.URL
+	defer func() { ttsBase = old }()
+	text := strings.Repeat("satu ", 40) + ". " + strings.Repeat("dua ", 40)
+	if n := len(splitForTTS(text, 180)); n < 2 {
+		t.Fatalf("teks tes cuma %d potongan", n)
+	}
+	t0 := time.Now()
+	_, err := speakSource(context.Background(), config{TTSLang: "id"}, text)
+	// mp3 palsu (nol semua) boleh gagal di-decode; yang dicek cuma gak serial & gak panik.
+	_ = err
+	if d := time.Since(t0); d > 280*time.Millisecond {
+		t.Fatalf("unduh TTS masih satu-satu? %v", d)
+	}
+}

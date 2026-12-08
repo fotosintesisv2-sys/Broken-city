@@ -68,6 +68,7 @@ type config struct {
 	DBPath    string
 	TTSLang   string
 	TZ        *time.Location
+	Reasoning string
 }
 
 // loadEnv baca file KEY=VALUE (format .env bot). Variabel yang sudah ada di
@@ -182,6 +183,7 @@ func loadConfig() config {
 		DBPath:    envOr("CALL_DB", "wa-call.db"),
 		TTSLang:   envOr("CALL_TTS_LANG", "id"),
 		TZ:        loadTZ(),
+		Reasoning: envOr("CALL_REASONING", "low"),
 	}
 	for _, n := range strings.Split(envOr("CALL_ALLOW", ""), ",") {
 		if n = normNum(n); n != "" {
@@ -336,13 +338,23 @@ func chat(ctx context.Context, cfg config, extra string, history []chatMsg) (aiR
 		sys += "\n\n" + extra
 	}
 	msgs := append([]chatMsg{{Role: "system", Content: sys}}, history...)
-	reqBody, _ := json.Marshal(map[string]any{
+	body := map[string]any{
 		"model":           cfg.ChatModel,
 		"messages":        msgs,
 		"temperature":     0.6,
 		"max_tokens":      1024, // model "mikir" (gpt-oss, qwen3) makan token buat mikir dulu
 		"response_format": map[string]string{"type": "json_object"},
-	})
+	}
+	// gpt-oss itu model "mikir": makin banyak mikir makin lama jawab. Di telepon
+	// mending cepet: reasoning_effort low (bisa low/medium/high, CALL_REASONING),
+	// dan teks mikirnya gak usah dikirim balik.
+	if strings.Contains(cfg.ChatModel, "gpt-oss") {
+		if cfg.Reasoning != "" {
+			body["reasoning_effort"] = cfg.Reasoning
+		}
+		body["include_reasoning"] = false
+	}
+	reqBody, _ := json.Marshal(body)
 	req, _ := http.NewRequestWithContext(ctx, "POST", groqBase+"/chat/completions", bytes.NewReader(reqBody))
 	req.Header.Set("Authorization", "Bearer "+cfg.GroqKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -448,22 +460,41 @@ func (q *seqSource) Close() error {
 	return nil
 }
 
+func ttsFetch(ctx context.Context, cfg config, part string) ([]byte, error) {
+	u := ttsBase + "?ie=UTF-8&client=tw-ob&tl=" + url.QueryEscape(cfg.TTSLang) + "&q=" + url.QueryEscape(part)
+	req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := httpc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	if resp.StatusCode != 200 || len(data) < 200 {
+		return nil, fmt.Errorf("TTS HTTP %d", resp.StatusCode)
+	}
+	return data, nil
+}
+
 func speakSource(ctx context.Context, cfg config, text string) (meowcaller.AudioSource, error) {
+	parts := splitForTTS(text, 180)
+	// Semua potongan diunduh barengan (bukan satu-satu) biar jawaban panjang gak nambah lama.
+	datas := make([][]byte, len(parts))
+	errs := make([]error, len(parts))
+	var wg sync.WaitGroup
+	for i, part := range parts {
+		wg.Add(1)
+		go func(i int, part string) {
+			defer wg.Done()
+			datas[i], errs[i] = ttsFetch(ctx, cfg, part)
+		}(i, part)
+	}
+	wg.Wait()
 	q := &seqSource{}
-	for _, part := range splitForTTS(text, 180) {
-		u := ttsBase + "?ie=UTF-8&client=tw-ob&tl=" + url.QueryEscape(cfg.TTSLang) + "&q=" + url.QueryEscape(part)
-		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
-		req.Header.Set("User-Agent", "Mozilla/5.0")
-		resp, err := httpc.Do(req)
-		if err != nil {
+	for i, data := range datas {
+		if errs[i] != nil {
 			q.Close()
-			return nil, err
-		}
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
-		resp.Body.Close()
-		if resp.StatusCode != 200 || len(data) < 200 {
-			q.Close()
-			return nil, fmt.Errorf("TTS HTTP %d", resp.StatusCode)
+			return nil, errs[i]
 		}
 		f, err := os.CreateTemp("", "wacall-*.mp3")
 		if err != nil {
@@ -650,6 +681,7 @@ func (s *session) statLoop() {
 
 // say: ucapkan teks; then (boleh nil) dipanggil setelah selesai ngomong.
 func (s *session) say(text string, then func()) {
+	t0 := time.Now()
 	src, err := speakSource(s.ctx, s.app.cfg, text)
 	if err != nil {
 		fmt.Printf("[call %s] TTS gagal: %v\n", s.who, err)
@@ -667,6 +699,7 @@ func (s *session) say(text string, then func()) {
 		})
 	})
 	s.player.Play(src)
+	fmt.Printf("[call %s] 🔊 mulai ngomong (suara siap %.1f dtk)\n", s.who, time.Since(t0).Seconds())
 }
 
 func (s *session) listen() {
@@ -745,6 +778,7 @@ func (s *session) turn(pcm []float32) {
 			fmt.Printf("[call %s] 💾 rekaman: %s\n", s.who, p)
 		}
 	}
+	tSTT := time.Now()
 	text, err := transcribe(ctx, s.app.cfg, pcm)
 	if err != nil {
 		fmt.Printf("[call %s] STT gagal: %v\n", s.who, err)
@@ -756,7 +790,7 @@ func (s *session) turn(pcm []float32) {
 		s.listen()
 		return
 	}
-	fmt.Printf("[call %s] 🗣 %s\n", s.who, text)
+	fmt.Printf("[call %s] 🗣 (%.1f dtk) %s\n", s.who, time.Since(tSTT).Seconds(), text)
 
 	s.mu.Lock()
 	s.history = append(s.history, chatMsg{Role: "user", Content: text})

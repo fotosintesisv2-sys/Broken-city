@@ -73,9 +73,10 @@ pm2 logs wacall      # lihat log telepon: 🗣 omongan penelepon, 🤖 jawaban b
 | `CALL_GREETING` | `Halo {nama}, ada yang bisa aku bantu?` | Kalimat pembuka. `{nama}` diganti nama penelepon (nama kontak di HP bot, kalau gak ada pakai nama profil WA-nya). Kalau namanya gak ketemu, `{nama}` dibuang: jadi `Halo, ada yang bisa aku bantu?` |
 | `CALL_GREET_DELAY_MS` | `2000` | Abis diangkat, bot diam dulu segini (milidetik). Kalau penelepon ngomong duluan, langsung dijawab tanpa sapaan. Kalau tetap diam, baru bot nyapa |
 | `CALL_REKAM_DIR` | kosong (mati) | Folder buat nyimpen tiap omongan yang ditangkap bot (`.wav`). Buat ngecek bot dengernya kayak gimana. Ingat hapus lagi, isinya suara orang |
+| `CALL_REASONING` | `low` | Cuma buat model `gpt-oss`: seberapa banyak AI "mikir" dulu (`low`/`medium`/`high`). Makin tinggi makin pinter tapi makin lama jawab |
 | `CALL_TZ` | `TZ` sistem, kalau kosong `Asia/Jakarta` (WIB) | Zona waktu buat jawab "jam berapa sekarang". WITA: `Asia/Makassar`, WIT: `Asia/Jayapura` |
 | `CALL_LOG` | `warn` | Isi `debug` buat log detail koneksi & audio telepon (buat lapor bug) |
-| `CALL_MODEL` | sama dengan `GROQ_MODEL` | Model AI buat telepon |
+| `CALL_MODEL` | sama dengan `GROQ_MODEL` | Model AI buat telepon. Mau lebih cepet: `openai/gpt-oss-20b` |
 | `CALL_STT_MODEL` | `whisper-large-v3-turbo` | Model Groq buat ngubah suara jadi teks |
 | `CALL_WA_VERSION` | otomatis (versi terbaru) | Patok versi WhatsApp Web manual kalau muncul `Client outdated (405)`, mis. `2.3000.1057874394` |
 
