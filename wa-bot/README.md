@@ -1,6 +1,6 @@
-# Bot WA v4 — Lite
+# AkaneBot✨ (Bot WA v4 — Lite)
 
-Versi ringan dari bot WA Mas Adam: fokus ke **download**, **sticker**, edit
+Versi ringan dari bot WA Mas Adam, sekarang namanya AkaneBot✨: fokus ke **download**, **sticker**, edit
 gambar/video, `.ai`/`.magi`, dan tools grup.
 Fitur hiburan (game, ramalan, joke), dev tools, dan utilitas kecil sudah dihapus.
 
