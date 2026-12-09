@@ -244,6 +244,278 @@ const ffErr = (e) => {
 
 const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
+// ============================================================
+//  TEKS DI GAMBAR (.smeme & .brat)
+// ============================================================
+// Font ikut di repo (assets/fonts, lisensi SIL OFL) biar hasilnya sama di HP
+// mana pun: Anton (tebal ala Impact) buat meme, Arimo (setara Arial) buat brat.
+// Kalau file font-nya gak ada, ffmpeg pakai font bawaan sistem.
+const FONT_DIR  = path.join(__dirname, 'assets', 'fonts');
+const FONT_MEME = path.join(FONT_DIR, 'Anton-Regular.ttf');
+const FONT_BRAT = path.join(FONT_DIR, 'Arimo.ttf');
+const dtFont = (file) => (file && fs.existsSync(file) ? `fontfile='${file}':` : '');
+
+// y_align=font (FFmpeg 6.1+) bikin posisi vertikal ngikut garis font, bukan
+// huruf tertinggi di teks itu. Tanpa ini, kata "ace" kegambar lebih tinggi
+// dari "the" di baris yang sama. FFmpeg lama: fallback ke perilaku bawaan.
+let _yAlign = null;
+async function dtYAlign() {
+    if (_yAlign === null) {
+        try { _yAlign = /y_align/.test(await cmd('ffmpeg -hide_banner -h filter=drawtext 2>&1')) ? ':y_align=font' : ''; }
+        catch { _yAlign = ''; }
+    }
+    return _yAlign;
+}
+
+/**
+ * Ukur kotak tinta beberapa teks sekaligus (1 proses ffmpeg). Tiap teks
+ * digambar putih di atas hitam, lalu dibaca filter cropdetect. Hasilnya
+ * beneran diukur dari font-nya, bukan ditebak dari jumlah huruf.
+ * @returns {Array<{w:number,h:number,x:number,y:number}|null>} x/y relatif ke
+ *          titik gambar drawtext (bisa negatif karena outline).
+ */
+async function ukurTeks(list, font, size, border = 0) {
+    if (!list.length) return [];
+    const PAD = Math.ceil(border + size * 0.3 + 10);
+    const yAlign = await dtYAlign();
+    const files = [];
+    try {
+        const chains = list.map((t, i) => {
+            const f = drawTextFile(t); files.push(f);
+            const W = 2 * Math.ceil((PAD * 2 + [...t].length * size * 1.3) / 2);
+            const H = 2 * Math.ceil((PAD * 2 + size * 1.8) / 2);
+            return `color=c=black:s=${W}x${H}:d=0.2,` +
+                `drawtext=${dtFont(font)}${dtText(f)}:fontsize=${size}:fontcolor=white:x=${PAD}:y=${PAD}${yAlign}` +
+                (border ? `:borderw=${border}:bordercolor=white` : '') +
+                `,cropdetect=limit=0.1:round=2:reset=0[o${i}]`;
+        });
+        const out = await cmd(`ffmpeg -hide_banner -filter_complex "${chains.join(';')}" ` +
+            list.map((_, i) => `-map "[o${i}]"`).join(' ') + ' -f null - 2>&1');
+        // Tiap rantai = 3 filter (color, drawtext, cropdetect), jadi cropdetect
+        // rantai ke-i namanya Parsed_cropdetect_(3i+2).
+        const last = new Map();
+        for (const m of out.matchAll(/Parsed_cropdetect_(\d+)[^\n]*?crop=(\d+):(\d+):(\d+):(\d+)/g)) last.set(+m[1], m);
+        return list.map((_, i) => {
+            const m = last.get(3 * i + 2);
+            return m ? { w: +m[2], h: +m[3], x: +m[4] - PAD, y: +m[5] - PAD } : null;
+        });
+    } finally { clean(...files); }
+}
+
+// Emoji: font biasa gak punya glyph emoji berwarna (jadi kotak "tofu"), jadi
+// emoji ditempel sebagai gambar dari Twemoji.
+const EMOJI_RE = /\p{Extended_Pictographic}(\p{Emoji_Modifier})?(️)?(‍\p{Extended_Pictographic}(\p{Emoji_Modifier})?(️)?)*|[\u{1F1E6}-\u{1F1FF}]{2}/gu;
+/** "halo😂bro" → [{type:'text',value:'halo'},{type:'emoji',value:'😂'},{type:'text',value:'bro'}] */
+function pecahEmoji(str) {
+    const segs = [];
+    let last = 0;
+    for (const m of str.matchAll(EMOJI_RE)) {
+        if (m.index > last) segs.push({ type: 'text', value: str.slice(last, m.index) });
+        segs.push({ type: 'emoji', value: m[0] });
+        last = m.index + m[0].length;
+    }
+    if (last < str.length) segs.push({ type: 'text', value: str.slice(last) });
+    return segs;
+}
+async function ambilEmoji(emoji) {
+    const code = [...emoji].map(ch => ch.codePointAt(0)).filter(cp => cp !== 0xFE0F).map(cp => cp.toString(16)).join('-');
+    const r = await axios.get(`https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/${code}.png`,
+        { responseType: 'arraybuffer', timeout: 15000 });
+    const p = tmp('png');
+    fs.writeFileSync(p, r.data);
+    return p;
+}
+
+/**
+ * Ukur tiap kata (boleh campur emoji) di ukuran acuan REF.
+ * refChar = huruf patokan tinggi baris (meme: "H", brat: "h").
+ */
+async function ukurKata(words, font, REF, border, refChar) {
+    const segsPerWord = words.map(pecahEmoji);
+    const texts = [...new Set(segsPerWord.flat().filter(s => s.type === 'text').map(s => s.value))];
+    const m = await ukurTeks([refChar, `${refChar} ${refChar}`, `${refChar}${refChar}`, ...texts], font, REF, border);
+    const ref    = m[0] || { w: REF * 0.6, h: REF * 0.75, x: 0, y: REF * 0.2 };
+    const space  = m[1] && m[2] ? Math.max(REF * 0.1, m[1].w - m[2].w) : REF * 0.28;
+    const emojiW = ref.h * 1.1;
+    const gap    = REF * 0.05;
+    const byText = new Map(texts.map((t, i) => [t, m[i + 3]]));
+    const hasil = segsPerWord.map(segs => {
+        const ss = segs.map(s => {
+            if (s.type === 'emoji') return { ...s, w: emojiW, offX: 0 };
+            const r = byText.get(s.value);
+            return { ...s, w: r ? r.w : [...s.value].length * REF * 0.55, offX: r ? r.x : 0 };
+        });
+        return { segs: ss, w: ss.reduce((a, s) => a + s.w, 0) + gap * Math.max(0, ss.length - 1) };
+    });
+    return { words: hasil, space, refTop: ref.y, refH: ref.h, emojiW, gap };
+}
+
+/** Taruh satu baris kata mulai dari x, garis atas huruf patokan di yTop. */
+function opsBaris(ops, M, words, k, x, sela, yTop, gaya) {
+    let cur = x;
+    words.forEach((w, wi) => {
+        w.segs.forEach((s, si) => {
+            if (s.type === 'emoji') {
+                const sz = Math.round(M.emojiW * k);
+                ops.push({ emoji: s.value, x: Math.round(cur), y: Math.round(yTop + (M.refH - M.emojiW) * k / 2), size: sz });
+            } else {
+                ops.push({ ...gaya, text: s.value, x: Math.round(cur - s.offX * k), y: Math.round(yTop - M.refTop * k) });
+            }
+            cur += s.w * k + (si < w.segs.length - 1 ? M.gap * k : 0);
+        });
+        if (wi < words.length - 1) cur += sela;
+    });
+}
+
+/**
+ * Gambar semua op ke kanvas 512x512 lalu simpan jadi sticker webp.
+ * base: { image: path } (di-crop kotak, nutup penuh) atau { color: 'white' }.
+ */
+async function renderSticker(base, ops, out) {
+    const yAlign = await dtYAlign();
+    const files = [], emojiFiles = [];
+    try {
+        const inputs = [base.image ? `-i "${base.image}"` : `-f lavfi -i color=c=${base.color || 'white'}:s=512x512:d=1`];
+        const draw = ops.filter(o => o.text).map(o => {
+            const f = drawTextFile(o.text); files.push(f);
+            return `drawtext=${dtFont(o.font)}${dtText(f)}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}` +
+                (o.border ? `:borderw=${o.border}:bordercolor=${o.borderColor || 'black'}` : '');
+        });
+        let graph = `[0:v]${base.image ? 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1,' : ''}format=rgb24` +
+            (draw.length ? ',' + draw.join(',') : '') + '[t0]';
+        let lastLbl = 't0', n = 0;
+        for (const o of ops.filter(o => o.emoji)) {
+            let p;
+            try { p = await ambilEmoji(o.emoji); } catch (e) { console.warn('[emoji] gagal ambil', o.emoji, e.message); continue; }
+            emojiFiles.push(p);
+            n++;
+            inputs.push(`-i "${p}"`);
+            graph += `;[${n}:v]scale=${o.size}:${o.size}[e${n}];[${lastLbl}][e${n}]overlay=${o.x}:${o.y}[t${n}]`;
+            lastLbl = `t${n}`;
+        }
+        // Sticker statis WA maks ~100 KB: turunin kualitas kalau kegedean.
+        for (const q of [82, 65, 50, 35]) {
+            await cmd(`ffmpeg -y ${inputs.join(' ')} -filter_complex "${graph}" -map "[${lastLbl}]" -frames:v 1 ` +
+                `-c:v libwebp -q:v ${q} -compression_level 6 "${out}"`);
+            if (fs.statSync(out).size <= 100 * 1024) break;
+        }
+        return out;
+    } finally { clean(...files, ...emojiFiles); }
+}
+
+/**
+ * Bagi kata jadi n baris berurutan dengan baris terpanjang sependek mungkin.
+ * @returns {number[][]} indeks kata per baris
+ */
+function bagiBaris(widths, n, space) {
+    const N = widths.length;
+    n = Math.min(n, N);
+    const lebar = (a, b) => { let s = 0; for (let i = a; i < b; i++) s += widths[i]; return s + space * (b - a - 1); };
+    // best[j][i] = baris terpanjang minimal buat i kata pertama dalam j baris
+    const best = Array.from({ length: n + 1 }, () => new Array(N + 1).fill(Infinity));
+    const cut  = Array.from({ length: n + 1 }, () => new Array(N + 1).fill(0));
+    best[0][0] = 0;
+    for (let j = 1; j <= n; j++) for (let i = j; i <= N; i++) for (let p = j - 1; p < i; p++) {
+        const v = Math.max(best[j - 1][p], lebar(p, i));
+        if (v < best[j][i]) { best[j][i] = v; cut[j][i] = p; }
+    }
+    const lines = [];
+    for (let j = n, i = N; j > 0; j--) { const p = cut[j][i]; lines.unshift([...Array(i - p).keys()].map(x => x + p)); i = p; }
+    return lines;
+}
+
+const MEME = { C: 512, MARGIN: 14, REF: 100, BORDER: 0.09, MAX: 96, MIN_COMFY: 44, BLOCK: 0.38, STEP: 1.14 };
+
+/** Susun teks meme (huruf besar) jadi maks 3 baris dengan font sebesar mungkin. */
+async function susunMeme(teks) {
+    const words = teks.toUpperCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return null;
+    const { REF, C, MARGIN } = MEME;
+    const M = await ukurKata(words, FONT_MEME, REF, Math.round(REF * MEME.BORDER), 'H');
+    const W = M.words.map(w => w.w);
+    const TW = C - MARGIN * 2;
+    let pilih = null;
+    for (let n = 1; n <= Math.min(3, words.length); n++) {
+        const lines = bagiBaris(W, n, M.space);
+        const maxW  = Math.max(...lines.map(l => l.reduce((a, i) => a + W[i], 0) + M.space * (l.length - 1)));
+        const kH    = (C * MEME.BLOCK) / (M.refH * (1 + MEME.STEP * (n - 1)));
+        const size  = Math.floor(Math.min(MEME.MAX, REF * TW / maxW, REF * kH));
+        // Baris tambahan cuma dipakai kalau bikin hurufnya jelas lebih gede.
+        if (!pilih || size > pilih.size * 1.12 || (pilih.size < MEME.MIN_COMFY && size > pilih.size)) pilih = { n, lines, size };
+    }
+    return { M, ...pilih };
+}
+
+/** Op gambar buat satu blok meme (atas/bawah). */
+function opsMeme(ops, susun, posisi) {
+    const { M, lines, size } = susun;
+    const k = size / MEME.REF;
+    const step = M.refH * k * MEME.STEP;
+    const blockH = M.refH * k + step * (lines.length - 1);
+    const y0 = posisi === 'atas' ? MEME.MARGIN : MEME.C - MEME.MARGIN - blockH;
+    const gaya = { font: FONT_MEME, size, color: 'white', border: Math.max(2, Math.round(MEME.REF * MEME.BORDER * k)), borderColor: 'black' };
+    lines.forEach((idx, i) => {
+        const ws = idx.map(j => M.words[j]);
+        const lw = (ws.reduce((a, w) => a + w.w, 0) + M.space * (ws.length - 1)) * k;
+        opsBaris(ops, M, ws, k, (MEME.C - lw) / 2, M.space * k, y0 + i * step, gaya);
+    });
+}
+
+/** Sticker meme: foto di-crop kotak, teks atas/bawah putih ber-outline. */
+async function bikinStickerMeme(imgPath, atas, bawah, out) {
+    const ops = [];
+    const [sa, sb] = await Promise.all([atas ? susunMeme(atas) : null, bawah ? susunMeme(bawah) : null]);
+    if (sa) opsMeme(ops, sa, 'atas');
+    if (sb) opsMeme(ops, sb, 'bawah');
+    return renderSticker({ image: imgPath }, ops, out);
+}
+
+const BRAT = { C: 512, MARGIN: 20, REF: 100, MAX: 150, MIN: 16, STEP: 1.06 };
+
+/**
+ * Sticker brat: putih, teks hitam huruf kecil, rata kiri-kanan, mulai dari
+ * pojok kiri atas, font sebesar mungkin yang masih muat.
+ */
+async function bikinStickerBrat(teks, out) {
+    const words = teks.toLowerCase().split(/\s+/).filter(Boolean);
+    const { REF, C, MARGIN } = BRAT;
+    const M = await ukurKata(words, FONT_BRAT, REF, 0, 'h');
+    const TW = C - MARGIN * 2, TH = C - MARGIN * 2;
+    // Tinggi kotak satu baris (dari atas huruf tinggi sampai bawah huruf "g").
+    const lineBox = M.refH * 1.3;
+    const wrap = (k) => {
+        const lines = [[]];
+        let cur = 0;
+        M.words.forEach((w, i) => {
+            const ww = w.w * k, sp = M.space * k;
+            if (lines[lines.length - 1].length && cur + sp + ww > TW) { lines.push([]); cur = 0; }
+            cur += (lines[lines.length - 1].length ? sp : 0) + ww;
+            lines[lines.length - 1].push(i);
+        });
+        return lines;
+    };
+    let size = BRAT.MIN, lines = wrap(BRAT.MIN / REF);
+    for (let s = BRAT.MAX; s >= BRAT.MIN; s -= 2) {
+        const k = s / REF;
+        if (Math.max(...M.words.map(w => w.w * k)) > TW) continue;
+        const l = wrap(k);
+        const tinggi = (l.length - 1) * s * BRAT.STEP + lineBox * k;
+        if (tinggi <= TH) { size = s; lines = l; break; }
+    }
+    const k = size / REF;
+    const ops = [];
+    const gaya = { font: FONT_BRAT, size, color: 'black' };
+    lines.forEach((idx, i) => {
+        const ws = idx.map(j => M.words[j]);
+        const sum = ws.reduce((a, w) => a + w.w * k, 0);
+        // Rata kiri-kanan, kecuali baris terakhir & baris satu kata (rata kiri).
+        const justify = i < lines.length - 1 && ws.length > 1;
+        const sela = justify ? (TW - sum) / (ws.length - 1) : M.space * k;
+        opsBaris(ops, M, ws, k, MARGIN, sela, MARGIN + i * size * BRAT.STEP, gaya);
+    });
+    return renderSticker({ color: 'white' }, ops, out);
+}
+
 // ── Gaya AkaneBot ────────────────────────────────────────────────────────────
 // Satu tempat buat "suara" bot biar konsisten di semua command:
 //  - Ikon nandain JENIS pesan dan selalu sama (bukan emoji acak tiap baris,
@@ -3838,6 +4110,7 @@ const MENU_SECTIONS = [
         ['.toimg',           'Sticker jadi foto'],
         ['.tovid',           'Sticker gerak jadi video'],
         ['.brat <teks>',     'Sticker teks gaya "brat"'],
+        ['.smeme <atas>|<bawah>', 'Sticker meme dari foto/sticker (emoji bisa)'],
         ['.stickerly <kata>','Cari sticker online'],
     ]},
     { key: 'img', alias: ['gambar', 'image'], icon: '🎨', title: 'Edit Foto', blurb: 'hapus bg, HD, meme, filter', items: [
@@ -3853,7 +4126,6 @@ const MENU_SECTIONS = [
         ['.imgfilter <f>',   'sepia, sketch, invert, pixelate, dll'],
         ['.imgcrop <rasio>', '1:1, 16:9, 9:16, 4:3'],
         ['.meme <teks>',     'Bikin meme (ada juga .memetop & .meme2)'],
-        ['.smeme <atas>|<bawah>', 'Meme 2 baris + emoji'],
         ['.teks <teks>',     'Tempel tulisan di foto/video'],
         ['.toanime',         'Efek kartun'],
         ['.getpp @user',     'Ambil foto profil orang'],
@@ -6268,73 +6540,18 @@ async function startBot() {
                 return;
             }
 
-            // .brat [teks] — bikin sticker ala cover album "Brat" (Charli XCX):
-            // background putih + teks lowercase di-wrap beberapa baris (bukan shrink 1 baris).
-            // Tidak butuh foto input, full generated pakai ffmpeg (lavfi color source),
-            // lalu dikonversi ke webp sticker (pipeline sama kayak .s).
-            if (lower.startsWith('.brat')) {
-                const raw = text.slice(5).trim();
-                if (!raw) {
-                    await balas('💡 *Cara pakai:* `.brat <teks>`\nContoh: .brat lagi males ngoding');
-                    return;
-                }
-                const full = raw.replace(/\s+/g, ' ').trim().toLowerCase();
-                if (!full) { await balas('✍️ Teksnya mana? Contoh: .brat lagi males ngoding'); return; }
-
-                const CANVAS = 512; // ukuran sticker WA standar
-                const words  = full.split(/\s+/);
-
-                // Word-wrap greedy berbasis estimasi lebar karakter (heuristik, gak ada
-                // library font-metrics di sini). Kalau 1 kata sendiri kepanjangan, biarin
-                // di 1 baris sendiri (gak dipotong paksa).
-                const wrapWords = (fontsize) => {
-                    const maxChars = Math.max(1, Math.floor((CANVAS * 0.85) / (fontsize * 0.58)));
-                    const lines = [];
-                    let cur = '';
-                    for (const w of words) {
-                        const cand = cur ? `${cur} ${w}` : w;
-                        if (cur && cand.length > maxChars) { lines.push(cur); cur = w; }
-                        else cur = cand;
-                    }
-                    if (cur) lines.push(cur);
-                    return lines;
-                };
-
-                // Coba fontsize gede dulu, turun bertahap kalau hasil wrap-nya kebanyakan baris
-                let fontsize = 32, lines = wrapWords(32);
-                for (const fs of [80, 60, 44, 32]) {
-                    const l = wrapWords(fs);
-                    fontsize = fs; lines = l;
-                    if (l.length <= 6) break;
-                }
-
+            // .brat <teks> — sticker ala cover album "Brat": background putih, teks hitam
+            // huruf kecil (font Arimo), rata kiri-kanan mulai pojok kiri atas, ukuran font
+            // dicari yang paling gede tapi masih muat (lebar teks diukur beneran via ffmpeg).
+            if (/^\.brat(\s|$)/.test(lower)) {
+                const full = text.slice(5).replace(/\s+/g, ' ').trim();
+                if (!full) { await balas(caraPakai('.brat <teks>', 'Contoh: .brat lagi males ngoding')); return; }
                 await balas('⏳ Lagi bikin sticker brat...');
-                const raw720 = tmp('jpg');
-                const out    = tmp('webp');
-                const lineFiles = lines.map(drawTextFile);
+                const out = tmp('webp');
                 try {
-                    const lineHeight = Math.round(fontsize * 1.15);
-                    const totalH     = lines.length * lineHeight;
-                    const startY     = Math.round((CANVAS - totalH) / 2);
-                    const drawFilters = lineFiles
-                        .map((f, i) => `drawtext=${dtText(f)}:fontsize=${fontsize}:fontcolor=black:x=(w-tw)/2:y=${startY + i * lineHeight}`)
-                        .join(',');
-
-                    await cmd(
-                        `ffmpeg -f lavfi -i color=c=white:s=${CANVAS}x${CANVAS}:d=1 ` +
-                        `-vf "${drawFilters}" -frames:v 1 "${raw720}" -y`
-                    );
-                    await cmd(
-                        `ffmpeg -i "${raw720}" -vcodec libwebp -vf "scale=512:512:force_original_aspect_ratio=decrease,` +
-                        `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -compression_level 6 -q:v 80 "${out}" -y`
-                    );
+                    await bikinStickerBrat(full, out);
                     await kirimSticker(out);
-                } catch (e) {
-                    await balas(`❌ Gagal: ${ffErr(e)}`);
-                    clean(out);
-                } finally {
-                    clean(raw720, ...lineFiles);
-                }
+                } catch (e) { clean(out); await balas(gagal(e, 'bikin sticker brat')); }
                 return;
             }
 
@@ -6562,149 +6779,30 @@ async function startBot() {
                 return;
             }
 
-            // .smeme [atas]|[bawah] — buat meme dari foto yang direply.
-            // Emoji di-render sebagai overlay PNG asli dari twemoji CDN, karena
-            // ffmpeg drawtext (freetype) gak bisa render glyph emoji berwarna —
-            // font yang dipakai cuma render glyph biasa, emoji jadi kotak "tofu".
-            if (lower.startsWith('.smeme') || capLow.startsWith('.smeme')) {
-                const rawCmd = lower.startsWith('.smeme') ? text : capRaw;
-                const parts  = rawCmd.slice(6).trim().split('|');
-                const topText = (parts[0] || '').trim();
-                const botText = (parts[1] || '').trim();
-                const imgBuf = await getImageBuffer();
-                if (!imgBuf) { await balas('📎 Reply fotonya, terus ketik `.smeme <teks atas>|<teks bawah>`'); return; }
-
-                // Regex emoji: base pictographic + optional skin-tone modifier + optional
-                // variation selector + optional rangkaian ZWJ (emoji gabungan, cth keluarga),
-                // ATAU 2 regional indicator (bendera negara).
-                const EMOJI_RE = /\p{Extended_Pictographic}(\p{Emoji_Modifier})?(\uFE0F)?(\u200D\p{Extended_Pictographic}(\p{Emoji_Modifier})?(\uFE0F)?)*|[\u{1F1E6}-\u{1F1FF}]{2}/gu;
-
-                // Pecah 1 baris teks jadi segmen berselang-seling {type:'text'|'emoji', value}
-                const splitSegments = (str) => {
-                    const segs = [];
-                    let lastIndex = 0;
-                    for (const m of str.matchAll(EMOJI_RE)) {
-                        if (m.index > lastIndex) segs.push({ type: 'text', value: str.slice(lastIndex, m.index) });
-                        segs.push({ type: 'emoji', value: m[0] });
-                        lastIndex = m.index + m[0].length;
-                    }
-                    if (lastIndex < str.length) segs.push({ type: 'text', value: str.slice(lastIndex) });
-                    return segs;
-                };
-
-                // Codepoint hex ala twemoji (strip variation selector FE0F, gabung ZWJ pakai '-')
-                const toCodepoint = (emoji) =>
-                    [...emoji].map(ch => ch.codePointAt(0)).filter(cp => cp !== 0xFE0F).map(cp => cp.toString(16)).join('-');
-
-                const topSegs   = topText ? splitSegments(topText) : [];
-                const botSegs   = botText ? splitSegments(botText) : [];
-                const hasEmoji  = [...topSegs, ...botSegs].some(s => s.type === 'emoji');
-
-                const imgPath = tmp('jpg');
-                const outPath = tmp('jpg');
-                const textFiles = [];   // file teks drawtext, dibersihin di finally
-                const tf = (t) => { const f = drawTextFile(t); textFiles.push(f); return dtText(f); };
+            // .smeme <atas>|<bawah> — sticker meme: foto/sticker direply di-crop kotak,
+            // teks atas/bawah huruf besar putih ber-outline (font Anton), ukuran otomatis
+            // sebesar mungkin. Emoji di-overlay dari Twemoji (drawtext gak bisa emoji warna).
+            if (/^\.smeme(\s|$)/.test(lower) || /^\.smeme(\s|$)/.test(capLow)) {
+                const rawCmd = /^\.smeme(\s|$)/.test(lower) ? text : capRaw;
+                const [atas = '', bawah = ''] = rawCmd.slice(6).split('|').map(s => s.replace(/\s+/g, ' ').trim());
+                if (!atas && !bawah) {
+                    await balas(caraPakai('.smeme <teks atas>|<teks bawah>', 'Reply foto/sticker. Contoh: .smeme terus terang|terang terusan 😂'));
+                    return;
+                }
+                const stk = mc.stickerMessage || quoted?.stickerMessage;
+                if (!(isImage || isQImage) && stk?.isAnimated) { await balas('❌ Sticker gerak belum bisa, pakai foto atau sticker diam ya.'); return; }
+                const imgBuf = (await getImageBuffer()) || (await getStickerBuffer());
+                if (!imgBuf) { await balas('📎 Reply foto atau sticker, terus ketik `.smeme <teks atas>|<teks bawah>`'); return; }
+                await balas('⏳ Lagi bikin sticker meme...');
+                // Ekstensi harus sesuai isi: ffmpeg nebak decoder gambar dari ekstensi file.
+                const imgPath = tmp((isImage || isQImage) ? 'jpg' : 'webp');
+                const out = tmp('webp');
                 try {
                     fs.writeFileSync(imgPath, imgBuf);
-
-                    if (!hasEmoji) {
-                        // Gak ada emoji → path lama, ffmpeg sendiri yang hitung center via text_w/w
-                        const filter = [
-                            topText ? `drawtext=${tf(topText)}:fontsize=60:fontcolor=white:x=(w-text_w)/2:y=20:bordercolor=black:borderw=3` : '',
-                            botText ? `drawtext=${tf(botText)}:fontsize=60:fontcolor=white:x=(w-text_w)/2:y=h-80:bordercolor=black:borderw=3` : '',
-                        ].filter(Boolean).join(',');
-                        await cmd(`ffmpeg -y -i "${imgPath}" -vf "${filter}" "${outPath}"`);
-                    } else {
-                        // Ada emoji → emoji di-overlay sebagai gambar terpisah (bukan drawtext),
-                        // jadi posisi horizontal harus dihitung manual di JS (butuh lebar
-                        // gambar asli lewat ffprobe, gak bisa pakai expression 'w' punya drawtext).
-                        const dims = await cmd(`ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "${imgPath}"`);
-                        const [imgW, imgH] = dims.trim().split('x').map(Number);
-                        if (!imgW || !imgH) throw new Error('Gagal baca dimensi gambar');
-
-                        const FONTSIZE   = 60;
-                        const EMOJI_SIZE = Math.round(FONTSIZE * 1.1);
-                        const GAP        = 8; // jarak antar segmen teks/emoji
-
-                        // Estimasi lebar per KARAKTER (bukan flat multiplier) — di font
-                        // proporsional, spasi/huruf sempit (i,l,t) jauh lebih kecil dari
-                        // huruf kapital/lebar (M,W). Flat multiplier salah ke 2 arah:
-                        // under-estimate buat teks banyak kapital ("BRO" numpuk),
-                        // over-estimate buat teks banyak spasi+huruf kecil ("Me And Bro").
-                        const charRatio = (ch) => {
-                            if (ch === ' ') return 0.28;
-                            if ('iIlj.,:;\'!|ᅵ'.includes(ch)) return 0.30;
-                            if ('frt'.includes(ch)) return 0.38;
-                            if ('mMW'.includes(ch)) return 0.85;
-                            if (/[A-Z]/.test(ch)) return 0.68;
-                            if (/[0-9]/.test(ch)) return 0.60;
-                            return 0.55; // huruf kecil rata-rata
-                        };
-                        const estimateWidth = (str) => [...str].reduce((sum, ch) => sum + charRatio(ch) * FONTSIZE, 0);
-
-                        // Download emoji unik dari twemoji CDN, di-cache biar gak download 2x
-                        // kalau emoji yang sama dipakai berkali-kali di teks yang sama.
-                        const emojiCache = new Map();
-                        const downloadEmoji = async (emoji) => {
-                            const code = toCodepoint(emoji);
-                            if (emojiCache.has(code)) return emojiCache.get(code);
-                            const url = `https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/${code}.png`;
-                            const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 15000 });
-                            const p = tmp('png');
-                            fs.writeFileSync(p, r.data);
-                            emojiCache.set(code, p);
-                            return p;
-                        };
-
-                        // Hitung posisi tiap segmen di 1 baris biar teks+emoji sejajar & center
-                        const buildLine = (segs, yPos) => {
-                            if (!segs.length) return { drawtexts: [], overlays: [] };
-                            const widths = segs.map(s => s.type === 'emoji' ? EMOJI_SIZE : estimateWidth(s.value));
-                            const totalW = widths.reduce((a, b) => a + b, 0) + GAP * Math.max(0, segs.length - 1);
-                            let cursor = Math.max(10, Math.round((imgW - totalW) / 2));
-                            const drawtexts = [];
-                            const overlays  = [];
-                            segs.forEach((s, i) => {
-                                if (s.type === 'text' && s.value) drawtexts.push({ text: s.value, x: cursor, y: yPos });
-                                else if (s.type === 'emoji')      overlays.push({ emoji: s.value, x: cursor, y: yPos - Math.round(EMOJI_SIZE * 0.15) });
-                                cursor += widths[i] + GAP;
-                            });
-                            return { drawtexts, overlays };
-                        };
-
-                        const topLine = buildLine(topSegs, 20);
-                        const botLine = buildLine(botSegs, imgH - 80);
-                        const allDrawtexts = [...topLine.drawtexts, ...botLine.drawtexts];
-                        const allOverlays  = [...topLine.overlays,  ...botLine.overlays];
-
-                        const overlayFiles = [];
-                        for (const ov of allOverlays) overlayFiles.push({ ...ov, path: await downloadEmoji(ov.emoji) });
-
-                        const textFilter = allDrawtexts
-                            .map(d => `drawtext=${tf(d.text)}:fontsize=${FONTSIZE}:fontcolor=white:x=${d.x}:y=${d.y}:bordercolor=black:borderw=3`)
-                            .join(',');
-
-                        // filter_complex: [0:v] → drawtext chain → overlay emoji satu-satu berurutan
-                        let filterComplex = textFilter ? `[0:v]${textFilter}[txt];` : `[0:v]null[txt];`;
-                        let lastLabel = 'txt';
-                        const inputs = [`-i "${imgPath}"`];
-                        overlayFiles.forEach((ov, i) => {
-                            inputs.push(`-i "${ov.path}"`);
-                            filterComplex += `[${i + 1}:v]scale=${EMOJI_SIZE}:${EMOJI_SIZE}[e${i}];`;
-                            filterComplex += `[${lastLabel}][e${i}]overlay=${ov.x}:${ov.y}[ov${i}];`;
-                            lastLabel = `ov${i}`;
-                        });
-                        filterComplex = filterComplex.replace(/;$/, '');
-
-                        await cmd(`ffmpeg -y ${inputs.join(' ')} -filter_complex "${filterComplex}" -map "[${lastLabel}]" "${outPath}"`);
-                        for (const ov of overlayFiles) clean(ov.path);
-                    }
-
-                    if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) throw new Error('hasil prosesnya kosong');
-                    const s = await sock.sendMessage(jidChat, { image: fs.readFileSync(outPath), caption: selesai('Memenya jadi 😂') }, { quoted: msg });
-                    logBot(s);
-                } catch (e) { await balas(gagal(e, 'bikin meme')); }
-                finally { clean(imgPath, outPath, ...textFiles); }
+                    await bikinStickerMeme(imgPath, atas, bawah, out);
+                    await kirimSticker(out);
+                } catch (e) { clean(out); await balas(gagal(e, 'bikin sticker meme')); }
+                finally { clean(imgPath); }
                 return;
             }
 
