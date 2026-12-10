@@ -1015,8 +1015,16 @@ const YT_COOKIES_FILE = require('path').join(require('os').homedir(), 'yt_cookie
 
 // Base flags yt-dlp — function, bukan string statis, biar cek file cookies selalu fresh
 // (gak perlu restart bot kalau cookies baru ditambahin belakangan)
+// Paksa IPv4 buat semua yt-dlp. Kebukti di HP owner (Des 2026): IPv6 ke YouTube
+// timeout (curl -6 → 20 dtk), IPv4 200 OK dalam 0,6 dtk. Python/yt-dlp nyoba IPv6
+// duluan → nyangkut di "Downloading webpage" sampe habis waktu, jadi .play/.yta
+// diem bermenit-menit lalu gagal. Dengan -4 format audio langsung kebaca.
+// Matiin pakai YTDLP_FORCE_IPV4=0 di .env kalau suatu saat IPv6-nya udah normal.
+const YTDLP_IPV4 = env('YTDLP_FORCE_IPV4', '1') !== '0';
+
 function getYtdlpBase(useCookies = true) {
     const flags = [
+        ...(YTDLP_IPV4 ? ['--force-ipv4'] : []),
         '--no-check-certificate',
         '--extractor-retries 2',      // cepat fail & fallback
         '--socket-timeout 25',        // 25 detik socket timeout
@@ -1817,7 +1825,15 @@ async function downloadFirstWorkingMatch(q) {
     console.log(`[play] "${q}" → ${candidates.length} kandidat: ${candidates.map(c => `${c.title} (${c.url})`).join(' || ')}`);
 
     let lastErr;
+    const mulai = Date.now();
     for (const [i, match] of candidates.entries()) {
+        // Tiap kandidat bisa makan beberapa menit kalau YouTube lagi nolak (semua
+        // jalur cadangan dicoba). Lewat 2,5 menit gak usah lanjut ke kandidat
+        // berikutnya — biar user langsung dapet kabar gagal, bukan nunggu tanpa ujung.
+        if (i > 0 && Date.now() - mulai > 150000) {
+            console.warn(`[play] Udah ${Math.round((Date.now() - mulai) / 1000)} dtk, kandidat sisanya dilewatin`);
+            break;
+        }
         const url = ytCanonicalUrl(match);
         console.log(`[play] Coba kandidat #${i + 1}: ${url} (asli dari yts: ${match.url})`);
         try {
@@ -3566,6 +3582,7 @@ function cookieArgs() {
 
 function ytdlpBaseArgs() {
     return [
+        ...(YTDLP_IPV4 ? ['--force-ipv4'] : []),   // lihat catatan YTDLP_IPV4
         '--no-playlist',
         '--no-warnings',
         '--no-progress',
