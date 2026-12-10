@@ -1804,6 +1804,69 @@ async function groupAct(sock, gid, jids, action) {
 }
 
 // ============================================================
+//  MUTE MEMBER (.mute @user) — semua pesan orangnya langsung dihapus bot
+// ============================================================
+// Disimpen ke data/mute.json biar mute-nya gak lepas pas bot restart.
+// Tiap orang dicatat pakai semua ID-nya (nomor & LID) dari data grup, karena
+// WA kadang ngirim pengirim sebagai LID padahal yang di-tag nomor (atau kebalik).
+const MUTE_FILE = path.join(__dirname, 'data', 'mute.json');
+let muteData = {};   // { [grupJid]: { [jidTarget]: { ids: [normNum...], until: ms (0 = sampai di-unmute), by } } }
+try {
+    if (fs.existsSync(MUTE_FILE)) muteData = JSON.parse(fs.readFileSync(MUTE_FILE, 'utf8')) || {};
+} catch (e) { console.warn('[mute] data/mute.json rusak, mulai dari kosong:', e.message); muteData = {}; }
+
+function simpanMute() {
+    try {
+        fs.mkdirSync(path.dirname(MUTE_FILE), { recursive: true });
+        fs.writeFileSync(MUTE_FILE, JSON.stringify(muteData));
+    } catch (e) { console.warn('[mute] gagal simpan:', e.message); }
+}
+
+/** Buang mute yang udah lewat waktunya. Return daftar mute aktif grup itu. */
+function muteAktif(gid) {
+    const g = muteData[gid];
+    if (!g) return {};
+    let berubah = false;
+    for (const [k, v] of Object.entries(g)) if (v.until && Date.now() > v.until) { delete g[k]; berubah = true; }
+    if (!Object.keys(g).length) delete muteData[gid];
+    if (berubah) simpanMute();
+    return muteData[gid] || {};
+}
+
+const cariMute = (gid, num) => Object.values(muteAktif(gid)).find(v => v.ids.includes(num)) || null;
+
+// Semua ID seorang peserta grup (yang ada aja), dinormalisasi.
+const idPeserta = (p) => [p?.id, p?.jid, p?.lid, p?.phoneNumber].filter(Boolean).map(normNum);
+
+/** "10m", "2j", "1d", "30 menit" → detik. Angka doang = menit. Maks 30 hari. */
+function parseDurasi(s) {
+    const m = String(s || '').trim().toLowerCase().match(/^(\d+)\s*(detik|menit|jam|hari|s|m|j|d)?$/);
+    if (!m) return null;
+    const unit = { detik: 1, s: 1, menit: 60, m: 60, jam: 3600, j: 3600, hari: 86400, d: 86400 }[m[2] || 'm'];
+    const det = parseInt(m[1], 10) * unit;
+    return det > 0 && det <= 30 * 86400 ? det : null;
+}
+
+function lamaMute(det) {
+    const out = [];
+    for (const [s, n] of [[86400, 'hari'], [3600, 'jam'], [60, 'menit'], [1, 'detik']]) {
+        if (det >= s) { out.push(`${Math.floor(det / s)} ${n}`); det %= s; }
+        if (out.length === 2) break;
+    }
+    return out.join(' ') || '0 detik';
+}
+
+/** Bot admin di grup ini? null = gak bisa dipastiin. */
+async function botAdminDi(sock, gid) {
+    try {
+        const self = [sock.user?.id, sock.user?.lid, CFG.BOT_NUMBER, CFG.BOT_LID].filter(Boolean).map(normNum);
+        const meta = await getGroupMeta(sock, gid);
+        const me = meta.participants.find(p => idPeserta(p).some(x => self.includes(x)));
+        return me ? !!me.admin : null;
+    } catch { return null; }
+}
+
+// ============================================================
 //  GIPHY (.pinvid, .stickerly) — butuh API key sendiri (gratis)
 // ============================================================
 const GIPHY_KEY_MSG =
@@ -4268,6 +4331,9 @@ const MENU_SECTIONS = [
     ]},
     { key: 'grup', alias: ['group'], icon: '👥', title: 'Grup', note: 'admin/owner', blurb: 'buat admin yang capek ngurus member', items: [
         ['.kick @user',      'Keluarin member'],
+        ['.mute @user [durasi]', 'Chat orangnya langsung dihapus (cth 10m, 2j, 1d)'],
+        ['.unmute @user',    'Cabut mute'],
+        ['.mutelist',        'Siapa aja yang lagi di-mute'],
         ['.add <nomor>',     'Masukin member'],
         ['.promote @user',   'Jadiin admin (owner)'],
         ['.demote @user',    'Copot admin (owner)'],
@@ -4295,7 +4361,7 @@ const MENU_SECTIONS = [
         ['.del',             'Hapus pesan bot terakhir'],
         ['.whoiam',          'Info nomor/LID kamu'],
         ['.whoisthis @user', 'Info nomor/LID orang'],
-        ['.mute / .unmute',  'Matiin bot di chat ini (owner)'],
+        ['.mute / .unmute',  'Tanpa tag: matiin bot di chat ini (owner)'],
         ['.grouponly on/off','Bot cuma jalan di grup (owner)'],
         ['.clear [n]',       'Hapus n pesan bot (admin)'],
         ['.fixsession <no>', 'Benerin sesi yang rusak (owner)'],
@@ -4771,6 +4837,20 @@ async function startBot() {
             const ownerNum  = normNum(CFG.OWNER_NUMBER);
             const ownerLidNum = CFG.OWNER_LID ? normNum(CFG.OWNER_LID) : '';
             const isOwner   = !!ownerNum && senderNum === ownerNum || !!ownerLidNum && senderNum === ownerLidNum;
+            // ── MUTE MEMBER: hapus pesan orang yang di-.mute ──────────
+            // Sengaja sebelum await apa pun (cek admin dll) biar pesannya cepet ilang.
+            // Command dari orang yang di-mute juga gak dijalanin.
+            // key.participantAlt (Baileys 7) = ID lain pengirim (LID ↔ nomor), ikut dicek.
+            if (isGroup && !msg.key.fromMe && !isOwner &&
+                (cariMute(jidChat, senderNum) || (msg.key.participantAlt && cariMute(jidChat, normNum(msg.key.participantAlt))))) {
+                const jenis = Object.keys(mc).filter(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage');
+                // protocolMessage (hapus/edit/setelan) & reaksi bukan pesan yang bisa dihapus.
+                if (jenis.some(k => k !== 'protocolMessage' && k !== 'reactionMessage')) {
+                    sock.sendMessage(jidChat, { delete: msg.key })
+                        .catch(e => console.warn('[mute] gagal hapus pesan', fmtJidNum(rawSenderJid), e?.message));
+                }
+                return;
+            }
             const isAdmin   = isGroup ? await isSenderAdmin(sock, jidChat, rawSenderJid) : false;
 
             if (!chatHistory[jidChat]) chatHistory[jidChat] = [];
@@ -4824,6 +4904,78 @@ async function startBot() {
             }
             // Blokir semua command kalau mute aktif (kecuali owner biar bisa unmute)
             if (global.mutedChats.has(jidChat) && !isOwner) return;
+
+            // .mute @user [durasi] / .unmute @user / .mutelist — admin grup.
+            // (.mute & .unmute TANPA tag tetap fitur lama di atas: bot diem di chat ini, owner.)
+            if (/^\.(mute|unmute)(\s|$)/.test(lower) || lower === '.mutelist') {
+                if (!isGroup) { await balas('👥 Ini cuma bisa di grup.'); return; }
+                if (!(isOwner || isAdmin)) { await balas('🙅 Ini khusus admin grup'); return; }
+                const kirimTag = async (teks, mentions) => { const s = await sock.sendMessage(jidChat, { text: teks, mentions }, { quoted: msg }); logBot(s); };
+
+                if (lower === '.mutelist') {
+                    const list = Object.entries(muteAktif(jidChat));
+                    if (!list.length) { await balas('🔊 Gak ada yang lagi di-mute di grup ini.'); return; }
+                    await kirimTag(kartu('LAGI DI-MUTE 🔇', list.map(([j, v]) =>
+                        `▸ @${jidUser(j)}  ${v.until ? `sisa ${lamaMute(Math.ceil((v.until - Date.now()) / 1000))}` : 'sampai di-unmute'}`
+                    ), 'cabut pakai .unmute @orangnya'), list.map(([j]) => j));
+                    return;
+                }
+
+                const unmute = lower.startsWith('.unmute');
+                let meta = null;
+                try { meta = await getGroupMeta(sock, jidChat); } catch {}
+                // Bot sendiri gak ikut di-mute kalau ke-tag (dicocokin ke semua ID-nya di data grup).
+                const selfIds = [sock.user?.id, sock.user?.lid, CFG.BOT_NUMBER, CFG.BOT_LID].filter(Boolean).map(normNum);
+                const selfP = meta?.participants.find(x => idPeserta(x).some(i => selfIds.includes(i)));
+                const self = [...selfIds, ...idPeserta(selfP)];
+                const targets = [...new Set((mc.extendedTextMessage?.contextInfo?.mentionedJid || []).filter(Boolean))]
+                    .filter(j => !self.includes(normNum(j)));
+                if (!targets.length) {
+                    await balas(unmute
+                        ? caraPakai('.unmute @orangnya')
+                        : caraPakai('.mute @orangnya [durasi]', 'Contoh: .mute @budi 10m · durasi: 30s, 10m, 2j, 1d · tanpa durasi = sampai di-unmute'));
+                    return;
+                }
+
+                if (unmute) {
+                    const g = muteAktif(jidChat);
+                    const lepas = [];
+                    for (const t of targets) {
+                        const n = normNum(t);
+                        for (const [k, v] of Object.entries(g)) if (k === t || v.ids.includes(n)) { delete g[k]; lepas.push(t); }
+                    }
+                    if (!Object.keys(g).length) delete muteData[jidChat];
+                    if (!lepas.length) { await balas('🤷 Orangnya emang gak lagi di-mute.'); return; }
+                    simpanMute();
+                    const uniq = [...new Set(lepas)];
+                    await kirimTag(`🔊 ${uniq.map(j => '@' + jidUser(j)).join(' ')} udah bisa ngomong lagi.`, uniq);
+                    return;
+                }
+
+                const sisa = text.replace(/^\.mute/i, '').replace(/@\S+/g, '').trim();
+                const detik = sisa ? parseDurasi(sisa) : 0;
+                if (detik === null) { await balas(caraPakai('.mute @orangnya [durasi]', 'Durasi: 30s, 10m, 2j, 1d (maks 30 hari) · tanpa durasi = sampai di-unmute')); return; }
+                const kena = [], lewat = [];
+                for (const t of targets) {
+                    const p = meta?.participants.find(x => idPeserta(x).includes(normNum(t)));
+                    const ids = [...new Set([normNum(t), ...idPeserta(p)])];
+                    const ownerT = (ownerNum && ids.includes(ownerNum)) || (ownerLidNum && ids.includes(ownerLidNum));
+                    // Owner gak bisa di-mute; admin grup cuma bisa di-mute sama owner.
+                    if (ownerT || (p?.admin && !isOwner)) { lewat.push(t); continue; }
+                    (muteData[jidChat] ||= {})[t] = { ids, until: detik ? Date.now() + detik * 1000 : 0, by: senderNum };
+                    kena.push(t);
+                }
+                if (kena.length) simpanMute();
+                const botAdmin = kena.length ? await botAdminDi(sock, jidChat) : null;
+                const tag = (arr) => arr.map(j => '@' + jidUser(j)).join(' ');
+                await kirimTag([
+                    kena.length && `🔇 ${tag(kena)} di-mute ${detik ? `selama *${lamaMute(detik)}*` : '*sampai di-unmute*'}. Semua chatnya bakal langsung aku hapus.`,
+                    lewat.length && `🙅 ${tag(lewat)} gak bisa di-mute${isOwner ? ' (owner bot)' : ' (admin atau owner)'}.`,
+                    botAdmin === false && '⚠️ Tapi aku belum admin di grup ini, jadi chatnya belum bisa kehapus. Jadiin aku admin dulu ya.',
+                ].filter(Boolean).join('\n'), [...kena, ...lewat]);
+                return;
+            }
+
             // Limit ukuran yang WhatsApp toleransi lewat Baileys.
             // Video: ~64MB hard limit dari WA CDN. Audio: ~16MB. Gambar: ~5MB.
             // kirimVideo otomatis compress kalau kegedean, biar gak kena BAD_FILE_SIZE.

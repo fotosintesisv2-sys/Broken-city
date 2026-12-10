@@ -4,3 +4,4 @@ node_modules/
 bot-media/
 yt_cookies.txt
 *.log
+data/
