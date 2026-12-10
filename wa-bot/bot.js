@@ -1867,6 +1867,162 @@ async function botAdminDi(sock, gid) {
 }
 
 // ============================================================
+//  HISTORI GRUP (.histori) — siapa ganti nama/foto/deskripsi/setelan grup dll
+// ============================================================
+// WA ngirim tiap perubahan grup ke bot sebagai pesan sistem (messageStubType)
+// yang bawa pelakunya (key.participant), waktunya, dan nilai barunya. Bot
+// nyatet itu ke data/histori-grup.json. WA gak nyediain cara ngambil histori
+// grup yang lama, jadi yang kecatat cuma perubahan SETELAH fitur ini jalan
+// (plus yang ikut sinkron riwayat kalau bot ditautkan ulang).
+// Buat ".histori" sambil reply: reply WA gak bawa waktu pesan aslinya, jadi
+// waktu kirim pesan grup juga dicatat (ID → detik) di data/histori-idx.json.
+const HISTORI_FILE = path.join(__dirname, 'data', 'histori-grup.json');
+const HISTORI_IDX_FILE = path.join(__dirname, 'data', 'histori-idx.json');
+const HISTORI_MAX = 500;    // perubahan per grup yang disimpen
+const HISTORI_IDX = 3000;   // waktu pesan per grup yang diinget
+
+const ST = proto.WebMessageInfo.StubType;
+const EPHEMERAL_SETTING = proto.Message.ProtocolMessage.Type.EPHEMERAL_SETTING;
+// Jenis perubahan → kategori buat filter ".histori <kategori>"
+const HISTORI_KAT = {
+    [ST.GROUP_CREATE]: 'nama', [ST.GROUP_CHANGE_SUBJECT]: 'nama',
+    [ST.GROUP_CHANGE_ICON]: 'foto', [ST.GROUP_CHANGE_DESCRIPTION]: 'deskripsi',
+    [ST.GROUP_CHANGE_ANNOUNCE]: 'setelan', [ST.GROUP_CHANGE_RESTRICT]: 'setelan',
+    [ST.GROUP_CHANGE_INVITE_LINK]: 'setelan', [ST.GROUP_MEMBER_ADD_MODE]: 'setelan',
+    [ST.GROUP_MEMBERSHIP_JOIN_APPROVAL_MODE]: 'setelan', ephemeral: 'setelan',
+    [ST.GROUP_PARTICIPANT_ADD]: 'member', [ST.GROUP_PARTICIPANT_REMOVE]: 'member',
+    [ST.GROUP_PARTICIPANT_LEAVE]: 'member', [ST.GROUP_PARTICIPANT_CHANGE_NUMBER]: 'member',
+    [ST.GROUP_PARTICIPANT_PROMOTE]: 'admin', [ST.GROUP_PARTICIPANT_DEMOTE]: 'admin',
+};
+const HISTORI_FILTER = { nama: 'nama', foto: 'foto', pp: 'foto', deskripsi: 'deskripsi', desk: 'deskripsi', desc: 'deskripsi',
+    setelan: 'setelan', setting: 'setelan', member: 'member', anggota: 'member', admin: 'admin' };
+
+let historiData = {};   // { [grupJid]: [{ id, t, tipe, aktor, p: [...] }] } urut waktu
+try {
+    if (fs.existsSync(HISTORI_FILE)) historiData = JSON.parse(fs.readFileSync(HISTORI_FILE, 'utf8')) || {};
+} catch (e) { console.warn('[histori] data/histori-grup.json rusak, mulai dari kosong:', e.message); historiData = {}; }
+const historiIdx = new Map();   // grupJid → Map(idPesan → detik)
+try {
+    if (fs.existsSync(HISTORI_IDX_FILE))
+        for (const [g, arr] of Object.entries(JSON.parse(fs.readFileSync(HISTORI_IDX_FILE, 'utf8')) || {})) historiIdx.set(g, new Map(arr));
+} catch (e) { console.warn('[histori] data/histori-idx.json rusak, mulai dari kosong:', e.message); }
+
+function tulisData(file, obj) {
+    try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file + '.tmp', JSON.stringify(obj));
+        fs.renameSync(file + '.tmp', file);   // atomic: file gak setengah jadi kalau HP mati pas nulis
+    } catch (e) { console.warn('[histori] gagal simpan', path.basename(file), e.message); }
+}
+// Index waktu pesan sering berubah → disimpen paling sering 1x/menit.
+let _idxKotor = false;
+setInterval(() => {
+    if (!_idxKotor) return;
+    _idxKotor = false;
+    tulisData(HISTORI_IDX_FILE, Object.fromEntries([...historiIdx].map(([g, m]) => [g, [...m]])));
+}, 60 * 1000).unref();
+
+const detikPesan = (m) => {
+    const t = m?.messageTimestamp;
+    const n = typeof t === 'number' ? t : (t && typeof t.toNumber === 'function') ? t.toNumber() : Number(t);
+    return Number.isFinite(n) && n > 0 ? n : Math.floor(Date.now() / 1000);
+};
+
+/**
+ * Dipanggil buat tiap pesan dari messages.upsert (notify & append) dan
+ * messaging-history.set. dariRiwayat = cuma catat perubahan grup, gak index pesan.
+ */
+function historiCatat(m, dariRiwayat = false) {
+    try {
+        const gid = m?.key?.remoteJid;
+        if (!gid || !gid.endsWith('@g.us') || !m.key.id) return;
+        const stub = m.messageStubType;
+        const eph = m.message?.protocolMessage?.type === EPHEMERAL_SETTING;
+        if ((stub && HISTORI_KAT[stub]) || eph) {
+            const list = historiData[gid] ||= [];
+            if (list.some(e => e.id === m.key.id)) return;   // dobel (notify + append / riwayat)
+            list.push({
+                id: m.key.id,
+                t: detikPesan(m),
+                tipe: eph ? 'ephemeral' : stub,
+                // Pelaku: key.participant (biasanya LID); foto grup kadang cuma di m.participant.
+                aktor: m.key.participant || m.participant || '',
+                aktorAlt: m.key.participantAlt || '',
+                p: eph ? [String(m.message.protocolMessage.ephemeralExpiration || 0)] : (m.messageStubParameters || []).map(String),
+            });
+            list.sort((a, b) => a.t - b.t);
+            if (list.length > HISTORI_MAX) list.splice(0, list.length - HISTORI_MAX);
+            tulisData(HISTORI_FILE, historiData);
+            return;
+        }
+        if (dariRiwayat || !m.message || m.message.protocolMessage || m.message.reactionMessage) return;
+        let idx = historiIdx.get(gid);
+        if (!idx) historiIdx.set(gid, idx = new Map());
+        idx.set(m.key.id, detikPesan(m));
+        if (idx.size > HISTORI_IDX) idx.delete(idx.keys().next().value);
+        _idxKotor = true;
+    } catch (e) { console.warn('[histori] gagal catat:', e.message); }
+}
+
+const BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+const fmtWaktu = (t) => {
+    const d = new Date(t * 1000);
+    return `${String(d.getDate()).padStart(2, '0')} ${BULAN[d.getMonth()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+const potong = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+
+// Peserta di parameter add/remove/promote/... : JSON {id, phoneNumber, lid} (Baileys 7),
+// versi lama cuma string JID.
+const pesertaHistori = (p) => p.map(x => { try { const o = JSON.parse(x); return o?.id || x; } catch { return x; } }).filter(Boolean);
+
+/** Satu perubahan → { teks, mentions }. Pelaku & orang yang kena di-tag. */
+function teksHistori(e) {
+    const mentions = [];
+    const tag = (j) => { if (!j) return 'seseorang'; mentions.push(j); return '@' + jidUser(j); };
+    const siapa = tag(e.aktor);
+    const p0 = e.p[0] || '';
+    const orang = () => pesertaHistori(e.p).map(tag).join(', ') || 'seseorang';
+    let apa;
+    switch (e.tipe) {
+        case ST.GROUP_CREATE:            apa = `bikin grup *"${potong(p0, 60)}"*`; break;
+        case ST.GROUP_CHANGE_SUBJECT:    apa = `ganti nama grup jadi *"${potong(p0, 80)}"*`; break;
+        case ST.GROUP_CHANGE_ICON:       apa = p0 ? 'ganti foto profil grup' : 'hapus foto profil grup'; break;
+        case ST.GROUP_CHANGE_DESCRIPTION: apa = p0 ? `ganti deskripsi grup: _"${potong(p0.replace(/\s+/g, ' '), 120)}"_` : 'hapus deskripsi grup'; break;
+        case ST.GROUP_CHANGE_ANNOUNCE:   apa = p0 === 'on' ? 'ngatur: cuma admin yang bisa kirim pesan' : 'ngatur: semua member bisa kirim pesan'; break;
+        case ST.GROUP_CHANGE_RESTRICT:   apa = p0 === 'on' ? 'ngatur: cuma admin yang bisa edit info grup' : 'ngatur: semua member bisa edit info grup'; break;
+        case ST.GROUP_CHANGE_INVITE_LINK: apa = 'reset link undangan grup'; break;
+        case ST.GROUP_MEMBER_ADD_MODE:   apa = p0 === 'all_member_add' ? 'ngatur: semua member bisa nambahin orang' : 'ngatur: cuma admin yang bisa nambahin orang'; break;
+        case ST.GROUP_MEMBERSHIP_JOIN_APPROVAL_MODE: apa = p0 === 'on' ? 'nyalain persetujuan admin buat gabung' : 'matiin persetujuan admin buat gabung'; break;
+        case 'ephemeral': {
+            const s = +p0;
+            apa = s ? `nyalain pesan sementara (${s >= 86400 ? Math.round(s / 86400) + ' hari' : Math.round(s / 3600) + ' jam'})` : 'matiin pesan sementara';
+            break;
+        }
+        case ST.GROUP_PARTICIPANT_ADD: {
+            const t = pesertaHistori(e.p);
+            apa = t.length === 1 && e.aktor && normNum(t[0]) === normNum(e.aktor) ? 'gabung ke grup' : `nambahin ${orang()}`;
+            break;
+        }
+        case ST.GROUP_PARTICIPANT_REMOVE:  apa = `ngeluarin ${orang()}`; break;
+        case ST.GROUP_PARTICIPANT_LEAVE:   apa = 'keluar dari grup'; break;
+        case ST.GROUP_PARTICIPANT_PROMOTE: apa = `jadiin ${orang()} admin`; break;
+        case ST.GROUP_PARTICIPANT_DEMOTE:  apa = `nyabut admin ${orang()}`; break;
+        case ST.GROUP_PARTICIPANT_CHANGE_NUMBER: apa = 'ganti nomor WA'; break;
+        default: apa = 'ngubah sesuatu di grup';
+    }
+    return { teks: `${siapa} ${apa}`, mentions };
+}
+
+/** "5 menit", "2 jam" — selisih waktu buat mode reply. */
+function selisihWaktu(det) {
+    det = Math.abs(det);
+    if (det < 60) return `${det} detik`;
+    if (det < 3600) return `${Math.round(det / 60)} menit`;
+    if (det < 86400) return `${Math.round(det / 3600)} jam`;
+    return `${Math.round(det / 86400)} hari`;
+}
+
+// ============================================================
 //  GIPHY (.pinvid, .stickerly) — butuh API key sendiri (gratis)
 // ============================================================
 const GIPHY_KEY_MSG =
@@ -4334,6 +4490,7 @@ const MENU_SECTIONS = [
         ['.mute @user [durasi]', 'Chat orangnya langsung dihapus (cth 10m, 2j, 1d)'],
         ['.unmute @user',    'Cabut mute'],
         ['.mutelist',        'Siapa aja yang lagi di-mute'],
+        ['.histori [jenis]', 'Siapa ganti nama/foto/deskripsi grup (reply chat = yang deket chat itu)'],
         ['.add <nomor>',     'Masukin member'],
         ['.promote @user',   'Jadiin admin (owner)'],
         ['.demote @user',    'Copot admin (owner)'],
@@ -4627,6 +4784,8 @@ async function startBot() {
     // Metadata grup berubah (member masuk/keluar, admin berubah, nama/desc diganti)
     // → buang cache biar status admin & daftar member selalu akurat.
     sock.ev.on('groups.update', (updates) => { for (const u of updates || []) if (u?.id) groupMetaCache.delete(u.id); });
+    // Sinkron riwayat (pas bot baru ditautkan) bisa bawa perubahan grup lama → ikut dicatat.
+    sock.ev.on('messaging-history.set', ({ messages }) => { for (const m of messages || []) historiCatat(m, true); });
     sock.ev.on('group-participants.update', (u) => { if (u?.id) groupMetaCache.delete(u.id); });
 
     // ── WATCHDOG: deteksi "zombie connection" ──────────────────────
@@ -7616,6 +7775,53 @@ async function startBot() {
 
             // ==================== GRUP TOOLS ====================
 
+            // .histori [kategori] — siapa ganti nama/foto/deskripsi/setelan grup, dll.
+            // Reply sebuah chat + .histori = perubahan yang waktunya paling deket sama chat itu.
+            if (/^\.(histori|riwayat)(\s|$)/.test(lower)) {
+                if (!isGroup) { await balas('👥 Ini cuma bisa di grup.'); return; }
+                const arg = lower.split(/\s+/)[1] || '';
+                const kat = arg ? HISTORI_FILTER[arg] : null;
+                if (arg && !kat) {
+                    await balas(caraPakai('.histori [nama/foto/deskripsi/setelan/member/admin]', 'Reply sebuah chat + .histori = perubahan yang paling deket sama waktu chat itu'));
+                    return;
+                }
+                const semua = (historiData[jidChat] || []).filter(e => !kat || HISTORI_KAT[e.tipe] === kat);
+                const label = kat ? ` (${kat})` : '';
+                if (!semua.length) {
+                    await balas(`🤷 Belum ada perubahan grup${label} yang kecatat.\n> bot baru nyatet perubahan sejak fitur ini dipasang, yang sebelumnya gak bisa diambil dari WhatsApp`);
+                    return;
+                }
+                const ci = mc.extendedTextMessage?.contextInfo;
+                const qid = ci?.quotedMessage ? ci.stanzaId : null;
+                let t0 = null, pilih, judul, catatan = '';
+                if (qid) {
+                    t0 = historiIdx.get(jidChat)?.get(qid) ?? null;
+                    if (t0 == null) { const raw = rawMsgCache.get(qid); if (raw) t0 = detikPesan(raw); }
+                }
+                if (t0 != null) {
+                    // 5 perubahan yang waktunya paling deket sama chat yang di-reply, ditampilin urut waktu.
+                    pilih = [...semua].sort((a, b) => Math.abs(a.t - t0) - Math.abs(b.t - t0)).slice(0, 5).sort((a, b) => a.t - b.t);
+                    judul = `HISTORI DEKET CHAT ITU${label}`;
+                    catatan = `chat yang di-reply dikirim ${fmtWaktu(t0)}`;
+                } else {
+                    pilih = semua.slice(-10);
+                    judul = `HISTORI GRUP${label}`;
+                    catatan = qid ? 'waktu chat yang di-reply gak kecatat (kelamaan / sebelum fitur ini aktif), jadi ini 10 perubahan terakhir'
+                                  : `${semua.length} perubahan kecatat · reply chat + .histori buat cari yang deket chat itu`;
+                }
+                const mentions = [];
+                const baris = [];
+                for (const e of pilih) {
+                    const h = teksHistori(e);
+                    mentions.push(...h.mentions);
+                    const rel = t0 != null ? ` · ${e.t === t0 ? 'pas' : selisihWaktu(e.t - t0) + (e.t < t0 ? ' sebelum' : ' sesudah')} chat itu` : '';
+                    baris.push(`▸ *${fmtWaktu(e.t)}*${rel}`, `   ${h.teks}`);
+                }
+                const s = await sock.sendMessage(jidChat, { text: kartu(judul, baris, catatan), mentions: [...new Set(mentions)] }, { quoted: msg });
+                logBot(s);
+                return;
+            }
+
             // .kick @user — kick member grup (admin only)
             if (lower.startsWith('.kick') && isGroup && (isOwner || isAdmin)) {
                 const mentioned = mc.extendedTextMessage?.contextInfo?.mentionedJid || [];
@@ -7766,6 +7972,9 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages) if (m?.message) rawMsgPut(m);
+        // Perubahan grup datang sebagai 'append' tanpa isi pesan → dicatat di sini,
+        // sebelum disaring. Waktu kirim pesan grup juga dicatat buat .histori + reply.
+        for (const m of messages) historiCatat(m);
         if (type !== 'notify') return;
         await Promise.all(messages.map(handleIncoming));
     });
