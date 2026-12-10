@@ -66,6 +66,12 @@ const CFG = {
     AI_BASE_URL:  env('AI_BASE_URL').replace(/\/+$/, ''),   // mis. https://xxx/v1 atau http://127.0.0.1:11434/v1 (Ollama)
     AI_KEY:       env('AI_KEY'),                         // boleh kosong (Ollama lokal)
     AI_MODEL:     env('AI_MODEL'),
+    // .agi → JARVIS (AI lokal di laptop, format OpenAI, lewat Tailscale).
+    // Key cuma dari env JARVIS_KEY — jangan ditulis di kode.
+    JARVIS_URL:   env('JARVIS_URL').replace(/\/+$/, ''),  // mis. https://nama-laptop.tailnet.ts.net/v1
+    JARVIS_KEY:   env('JARVIS_KEY'),
+    JARVIS_MODEL: env('JARVIS_MODEL', 'jarvis'),
+    JARVIS_MAX_TOKENS: Number(env('JARVIS_MAX_TOKENS', '600')) || 600,
     // Model Groq yang bisa baca gambar (.magi + foto, fallback .ocr).
     // qwen/qwen3.6-27b udah dihapus Groq ("does not exist") — dicek Des 2026.
     GROQ_VISION_MODEL: env('GROQ_VISION_MODEL', 'qwen/qwen3.8-27b'),
@@ -208,6 +214,7 @@ function clearCache({ isStartup = false } = {}) {
     const histKeys = Object.keys(chatHistory).length;
     _cdMap.clear();
     for (const k of Object.keys(chatHistory)) delete chatHistory[k];
+    for (const k of Object.keys(jarvisHistory)) delete jarvisHistory[k];
     for (const k of Object.keys(botMsgLog))  delete botMsgLog[k];
 
     // pendingDownloads: startup clear semua, periodic cuma yang udah expired (menu aktif jangan diganggu)
@@ -734,6 +741,56 @@ async function aiChat(messages) {
         }
     }
     return { text: stripThink(await groqChat(messages)), note: '' };
+}
+
+// .agi → JARVIS. GPU-nya cuma satu dan server JARVIS cuma layanin 1 request
+// sekaligus (sisanya 503), jadi di sini request dibikin antre satu-satu.
+const JARVIS_TIMEOUT_MS = 130000;   // doc JARVIS: minimal 120 dtk (server motong di 115 dtk → 504)
+const JARVIS_ANTRE_MAX  = 3;        // lebih dari ini langsung dibilang sibuk, biar gak nunggu belasan menit
+let _jarvisRantai = Promise.resolve();
+let _jarvisAntre  = 0;
+
+function jarvisErr(e) {
+    const st  = e.response?.status;
+    const msg = e.response?.data?.error?.message;
+    const why = st === 401 ? 'JARVIS_KEY salah / udah dihapus'
+        : st === 429 ? 'kena limit per menit'
+        : st === 503 ? 'GPU lagi dipakai / model belum siap'
+        : st === 504 ? 'jawabannya kelamaan (>115 dtk)'
+        : st === 404 ? 'JARVIS_URL salah'
+        : st ? `HTTP ${st}`
+        : e.code === 'ECONNABORTED' ? 'timeout'
+        : e.code === 'ENOTFOUND' ? 'alamat gak ketemu (Tailscale/DNS?)'
+        : e.code || e.message;
+    return msg ? `${why}: ${msg}` : why;
+}
+
+async function _jarvisPost(messages) {
+    const r = await axios.post(`${CFG.JARVIS_URL}/chat/completions`,
+        { model: CFG.JARVIS_MODEL, messages, max_tokens: CFG.JARVIS_MAX_TOKENS },
+        { headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CFG.JARVIS_KEY}` },
+          timeout: JARVIS_TIMEOUT_MS });
+    const out = stripThink(r.data?.choices?.[0]?.message?.content);
+    if (!out) throw new Error('jawaban kosong');
+    return out;
+}
+
+function jarvisChat(messages) {
+    if (_jarvisAntre >= JARVIS_ANTRE_MAX) {
+        const e = new Error('antrean bot penuh'); e.code = 'ANTRE_PENUH'; return Promise.reject(e);
+    }
+    _jarvisAntre++;
+    const jalan = _jarvisRantai.then(async () => {
+        try { return await _jarvisPost(messages); }
+        catch (e) {
+            // 503 = GPU sibuk / model belum siap → doc nyaranin coba lagi 5–10 dtk.
+            if (e.response?.status !== 503) throw e;
+            await new Promise(r => setTimeout(r, 7000));
+            return _jarvisPost(messages);
+        }
+    });
+    _jarvisRantai = jalan.catch(() => {}).finally(() => { _jarvisAntre--; });
+    return jalan;
 }
 
 // ============================================================
@@ -2767,6 +2824,7 @@ async function magickRun(args) {
 // ============================================================
 
 const chatHistory = {};
+const jarvisHistory = {};   // .agi — 10 pesan terakhir per chat
 const botMsgLog   = {};
 
 // ============================================================
@@ -4497,6 +4555,7 @@ const CD = {
     rb:          15,
     toanime:     20,
     gen:         30,  // .gen — tiap gambar makan kuota Model Studio
+    agi:          5,
 };
 
 // ============================================================
@@ -4569,6 +4628,8 @@ const MENU_SECTIONS = [
         ['.rs',              'Hapus ingatan .ai'],
         ['.magi <tanya>',    '3 AI voting + 1 hakim (bisa pakai foto)'],
         ['.gen <prompt>',    'Bikin gambar, atau edit foto yang direply'],
+        ['.agi <pesan>',     'Ngobrol sama JARVIS (AI lokal, bisa pakai foto)'],
+        ['.agi reset',       'Hapus ingatan .agi'],
     ]},
     { key: 'grup', alias: ['group'], icon: '👥', title: 'Grup', note: 'admin/owner', blurb: 'buat admin yang capek ngurus member', items: [
         ['.kick @user',      'Keluarin member'],
@@ -7152,6 +7213,56 @@ async function startBot() {
             if (lower === '.rs') {
                 chatHistory[jidChat] = [];
                 await balas(pick(['🧹 Oke, obrolan sebelumnya udah aku lupain', '🧹 Memori dihapus. Kita mulai dari nol ya']));
+                return;
+            }
+
+            // .agi → JARVIS (AI lokal di laptop). Ingat 10 pesan terakhir per chat.
+            if (/^\.agi(\s|$)/.test(lower)) {
+                const pesan = text.trim().slice(4).trim();
+                const adaFoto = isImage || isQImage;
+                if (pesan.toLowerCase() === 'reset') {
+                    delete jarvisHistory[jidChat];
+                    await balas('🧹 Ingatan JARVIS di chat ini udah dihapus.');
+                    return;
+                }
+                if (!pesan && !adaFoto) {
+                    await balas('💡 *Cara pakai:* `.agi <pesan>`\n📎 Bisa kirim/reply foto + `.agi <pertanyaan>`\n🧹 `.agi reset` buat hapus ingatannya');
+                    return;
+                }
+                if (!CFG.JARVIS_URL || !CFG.JARVIS_KEY) {
+                    await balas(isOwner ? '⚙️ JARVIS belum diset. Isi `JARVIS_URL` sama `JARVIS_KEY` di file `.env`, terus `pm2 restart wabot`.' : '❌ JARVIS belum diaktifin sama owner.');
+                    return;
+                }
+                const cdAgi = cooldown(senderNum, 'agi', CD.agi);
+                if (cdAgi) { await balas(tunggu(cdAgi)); return; }
+
+                const isiTeks = pesan || 'Jelasin gambar ini.';
+                let konten = isiTeks;
+                if (adaFoto) {
+                    let buf = null;
+                    try { buf = await getImageBuffer(); } catch (e) { console.warn('[agi] gagal ambil foto:', e?.message); }
+                    if (!buf || buf.length < 100) { await balas('❌ Fotonya gagal diambil, coba kirim ulang.'); return; }
+                    konten = [
+                        { type: 'text', text: isiTeks },
+                        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${buf.toString('base64')}` } },
+                    ];
+                }
+                // Riwayat cuma nyimpen teks (foto gak disimpen biar RAM gak bengkak).
+                const hist = jarvisHistory[jidChat] || (jarvisHistory[jidChat] = []);
+                try {
+                    sock.sendPresenceUpdate('composing', jidChat).catch(() => {});
+                    const reply = await jarvisChat([{ role: 'system', content: AI_SYSTEM }, ...hist, { role: 'user', content: konten }]);
+                    hist.push({ role: 'user', content: adaFoto ? `[kirim foto] ${isiTeks}` : isiTeks },
+                              { role: 'assistant', content: reply });
+                    if (hist.length > 10) hist.splice(0, hist.length - 10);
+                    await balas(waFormat(reply));
+                } catch (e) {
+                    const why = e.code === 'ANTRE_PENUH' ? e.message : jarvisErr(e);
+                    console.warn('[agi] gagal:', why);
+                    await balas('🤖 JARVIS lagi sibuk' + (isOwner ? `\n> ${why}` : ''));
+                } finally {
+                    sock.sendPresenceUpdate('paused', jidChat).catch(() => {});
+                }
                 return;
             }
 
