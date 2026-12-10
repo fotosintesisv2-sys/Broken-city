@@ -4575,7 +4575,7 @@ const MENU_SECTIONS = [
         ['.mute @user [durasi]', 'Chat orangnya langsung dihapus (cth 10m, 2j, 1d)'],
         ['.unmute @user',    'Cabut mute'],
         ['.mutelist',        'Siapa aja yang lagi di-mute'],
-        ['.histori [jenis]', 'Siapa ganti nama/foto/deskripsi grup (reply chat = yang deket chat itu)'],
+        ['.histori [semua] [jenis]', 'Siapa ganti nama/foto/deskripsi grup (reply chat = yang deket chat itu)'],
         ['.histori ambil',   'Tarik riwayat grup yang lama dari HP utama bot (admin)'],
         ['.add <nomor>',     'Masukin member'],
         ['.promote @user',   'Jadiin admin (owner)'],
@@ -7895,9 +7895,12 @@ async function startBot() {
                     return;
                 }
 
-                const kat = arg ? HISTORI_FILTER[arg] : null;
-                if (arg && !kat) {
-                    await balas(caraPakai('.histori [nama/foto/deskripsi/setelan/member/admin]', 'Reply sebuah chat + .histori = perubahan yang paling deket sama waktu chat itu · admin: .histori ambil = tarik riwayat lama'));
+                // .histori [semua] [kategori] — "semua" = tampilin semua yang kecatat, bukan cuma 10 terakhir
+                const argKat = lower.split(/\s+/).slice(1).filter(a => a !== 'semua');
+                const tampilSemua = argKat.length !== lower.split(/\s+/).length - 1;
+                const kat = argKat[0] ? HISTORI_FILTER[argKat[0]] : null;
+                if (argKat.length > 1 || (argKat[0] && !kat)) {
+                    await balas(caraPakai('.histori [semua] [nama/foto/deskripsi/setelan/member/admin]', 'Reply sebuah chat + .histori = perubahan yang paling deket sama waktu chat itu · admin: .histori ambil = tarik riwayat lama'));
                     return;
                 }
                 // Nama & deskripsi terakhir + pembuat grup dari info grup server WA (bisa lama).
@@ -7920,11 +7923,28 @@ async function startBot() {
                     pilih = [...semua].sort((a, b) => Math.abs(a.t - t0) - Math.abs(b.t - t0)).slice(0, 5).sort((a, b) => a.t - b.t);
                     judul = `HISTORI DEKET CHAT ITU${label}`;
                     catatan = `chat yang di-reply dikirim ${fmtWaktu(t0)}`;
+                } else if (tampilSemua) {
+                    // Semua yang kecatat, dipecah 40 per pesan biar gak kepanjangan.
+                    const cdSemua = cooldown(jidChat, 'historisemua', 60);
+                    if (cdSemua) { await balas(tunggu(cdSemua)); return; }
+                    const bagian = [];
+                    for (let i = 0; i < semua.length; i += 40) bagian.push(semua.slice(i, i + 40));
+                    for (const [i, isi] of bagian.entries()) {
+                        const mentions = [], baris = [];
+                        for (const e of isi) { const h = teksHistori(e); mentions.push(...h.mentions); baris.push(`▸ *${fmtWaktu(e.t)}*`, `   ${h.teks}`); }
+                        const s = await sock.sendMessage(jidChat, {
+                            text: kartu(`HISTORI GRUP${label}${bagian.length > 1 ? ` (${i + 1}/${bagian.length})` : ''}`, baris,
+                                i === bagian.length - 1 ? `${semua.length} perubahan kecatat` : ''),
+                            mentions: [...new Set(mentions)],
+                        }, i === 0 ? { quoted: msg } : {});
+                        logBot(s);
+                    }
+                    return;
                 } else {
                     pilih = semua.slice(-10);
                     judul = `HISTORI GRUP${label}`;
                     catatan = qid ? 'waktu chat yang di-reply gak kecatat (kelamaan / sebelum fitur ini aktif), jadi ini 10 perubahan terakhir'
-                                  : `${semua.length} perubahan kecatat · reply chat + .histori buat cari yang deket chat itu`;
+                                  : `${semua.length} perubahan kecatat${semua.length > 10 ? ' · .histori semua buat lihat semuanya' : ''} · reply chat + .histori buat cari yang deket chat itu`;
                 }
                 const mentions = [];
                 const baris = [];
