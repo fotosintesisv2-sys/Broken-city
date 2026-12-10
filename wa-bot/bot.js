@@ -1548,24 +1548,67 @@ async function getSpotifyPlaylist(id) {
 // tanpa perlu search ulang. Dipisah dari bestYouTubeMatch supaya .play/.playfull
 // (query teks bebas, tanpa target durasi dari Spotify) bisa pinjem logic scoring
 // yang sama tanpa duplikasi kode.
+// Huruf kecil, buang tanda baca/aksen → buat nyocokin kata query ke judul.
+const _normCari = (s) => String(s || '').toLowerCase().normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+// Seberapa banyak kata di query yang ada di judul + nama channel (0..1).
+// Dicocokin per kata utuh, jadi "faded" gak dianggap sama dengan "fade".
+// Nama yang ditulis nyambung ("yungkai") tetap kena lewat versi tanpa spasi.
+function _cocokQuery(q, v) {
+    const kata = [...new Set(_normCari(q).split(' ').filter(Boolean))];
+    if (!kata.length) return 0;
+    const hay  = ` ${_normCari(`${v.title} ${v.author?.name || ''}`)} `;
+    const rapat = hay.replace(/ /g, '');
+    const kena = kata.filter(k => hay.includes(` ${k} `) || (k.length >= 4 && rapat.includes(k)));
+    return kena.length / kata.length;
+}
+
+const PLAY_MAX_DETIK = 15 * 60;   // .play/.playfull: lewatin mix/kompilasi berjam-jam
+
 async function findBestYtMatches(q, targetSeconds = null, limit = 3) {
     const h     = await yts(q);
-    const cands = (h.videos || []).filter(v => v.seconds > 0).slice(0, 15);
+    let cands   = (h.videos || []).filter(v => v.seconds > 0).slice(0, 15);
     if (!cands.length) return [];
 
-    const scored = cands.map(v => {
-        let score = 0;
-        if (targetSeconds) {
+    // Jalur Spotify (ada target durasi): perilaku lama, gak diubah.
+    if (targetSeconds) {
+        const scored = cands.map(v => {
+            let score = 0;
             const diff = Math.abs(v.seconds - targetSeconds);
             score -= diff;
             if (diff <= 3)  score += 30;
             else if (diff <= 8) score += 12;
-        } else {
-            score += Math.log10((v.views || 1) + 1); // gak ada target durasi (search bebas) → prioritasin yang populer
-        }
-        if (/topic$/i.test(v.author?.name || ''))            score += 15; // upload audio resmi otomatis
-        if (/official\s*(audio|video|music video)/i.test(v.title)) score += 8;
-        if (/lyrics?|cover|remix|live|reaction|sped\s*up|slowed|nightcore|8d\s*audio/i.test(v.title)) score -= 12;
+            if (/topic$/i.test(v.author?.name || ''))            score += 15; // upload audio resmi otomatis
+            if (/official\s*(audio|video|music video)/i.test(v.title)) score += 8;
+            if (/lyrics?|cover|remix|live|reaction|sped\s*up|slowed|nightcore|8d\s*audio/i.test(v.title)) score -= 12;
+            return { v, score };
+        });
+        scored.sort((a, b) => b.score - a.score);
+        return scored.slice(0, limit).map(s => s.v);
+    }
+
+    // Search bebas (.play/.playfull). Dulu cuma views + "official" yang dihitung,
+    // urutan YouTube & kecocokan judul diabaikan → "faded alan walker" malah
+    // dapet "Fade", dan mix 80 menit bisa kepilih. Sekarang yang paling nentuin:
+    // kata query ada di judul, terus urutan relevansi dari YouTube.
+    const pendek = cands.filter(v => v.seconds <= PLAY_MAX_DETIK);
+    if (pendek.length) cands = pendek;
+    const qNorm = ` ${_normCari(q)} `;
+    const minta = (re) => re.test(qNorm);   // user sendiri yang nulis "remix"/"live"/dll → jangan dihukum
+    const scored = cands.map((v, rank) => {
+        const t = ` ${_normCari(v.title)} `;
+        let score = _cocokQuery(q, v) * 40;
+        score += (15 - rank) * 1.5;
+        score += Math.log10((v.views || 1) + 1) * 0.8;
+        if (/ topic$/i.test(` ${v.author?.name || ''}`)) score += 4;
+        if (/ official (audio|video|music video|lyric video|mv) /.test(t)) score += 4;
+        for (const [re, pen] of [
+            [/ (cover|karaoke|reaction|nightcore|instrumental) /, 15],
+            [/ (sped up|slowed|reverb|8d audio|8d) /, 15],
+            [/ (remix|live|mashup) /, 10],
+            [/ (lyrics?|lirik) /, 3],
+        ]) if (re.test(t) && !minta(re)) score -= pen;
         return { v, score };
     });
     scored.sort((a, b) => b.score - a.score);
