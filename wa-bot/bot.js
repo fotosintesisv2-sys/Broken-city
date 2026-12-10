@@ -1686,6 +1686,23 @@ function ytThumbUrl(match) {
     return `https://img.youtube.com/vi/${ytVideoId(match)}/hqdefault.jpg`;
 }
 
+// Foto lagu buat .play/.playfull: thumbnail HD (maxresdefault, 1280x720, tanpa
+// bingkai hitam) kalau ada; gak semua video punya → turun ke hqdefault.
+// Return Buffer atau null kalau dua-duanya gagal.
+async function ambilFotoLagu(match) {
+    for (const ukuran of ['maxresdefault', 'hqdefault']) {
+        try {
+            const r = await axios.get(`https://img.youtube.com/vi/${ytVideoId(match)}/${ukuran}.jpg`,
+                { responseType: 'arraybuffer', timeout: 15000 });
+            const buf = Buffer.from(r.data);
+            if (buf.length > 2000) return buf;
+        } catch (e) {
+            if (e.response?.status !== 404) console.warn(`[play] thumbnail ${ukuran} gagal: ${e.message}`);
+        }
+    }
+    return null;
+}
+
 // Bangun ulang URL kanonik dari videoId, JANGAN pakai match.url mentah dari
 // yts(). Alasannya: .yta/.yt terbukti jalan pakai URL yang ditempel manual user
 // (bentuk www.youtube.com/watch?v=ID), sedangkan yts() bisa ngasih bentuk lain
@@ -6159,7 +6176,7 @@ async function startBot() {
             // ==================== PLAY (cari lagu → foto lagu + audio MP3) ====================
             // .play = cuplikan 60 detik, .playfull = lagu utuh. Dulu dikirim sebagai
             // VIDEO (cover + audio di-render ffmpeg) — berat & lama di HP. Sekarang:
-            // 1 foto kartu "Now Playing" (1 frame, cepat) + audio MP3 terpisah.
+            // foto lagu (thumbnail YouTube polos) + audio MP3 terpisah.
             // Download lewat downloadFirstWorkingMatch(): kandidat dicoba berurutan
             // (skor tertinggi dulu), tiap kandidat lewat dlYTAudio() yang punya
             // fallback multi-client, jadi kalau kandidat #1 diblokir lanjut ke #2.
@@ -6186,18 +6203,13 @@ async function startBot() {
                         clean(fullAudio); fullAudio = null;
                         audioPath = previewAudio;
                     }
-                    let durasi = match.seconds || 0;
-                    try { durasi = (await getAudioDuration(audioPath)) || durasi; } catch {}
-
                     const artis = match.author?.name || '';
                     const caption = `🎵 *${match.title}*${artis ? '\n👤 ' + artis : ''}` +
                         (match.seconds ? `\n⏱️ ${secsToClock(match.seconds)}` : '') +
                         (playFull ? '' : `\n> cuplikan 60 detik · lagu utuhnya: .playfull ${q}`);
-                    const kartuLagu = await NativeFlow.buildNowPlayingImageSafe({
-                        thumbUrl: ytThumbUrl(match), title: match.title, artist: artis, query: q, durationSec: durasi,
-                    });
-                    if (kartuLagu?.buffer) {
-                        const s = await sock.sendMessage(jidChat, { image: kartuLagu.buffer, caption }, { quoted: msg });
+                    const fotoLagu = await ambilFotoLagu(match);
+                    if (fotoLagu) {
+                        const s = await sock.sendMessage(jidChat, { image: fotoLagu, caption }, { quoted: msg });
                         logBot(s);
                     } else {
                         await balas(caption);
