@@ -1220,19 +1220,23 @@ async function dlYT(url, quality = 'high', opts = {}) {
 async function dlYTAudio(url) {
     const out = tmp('mp3');
     let lastErr;
-    for (const client of YT_CLIENTS) {
-        const YT_EXTRA = `--extractor-args "youtube:player_client=${client}" --fragment-retries 3`;
+    // null = client bawaan yt-dlp (pakai JS runtime Deno/Node buat challenge YouTube).
+    // Dicoba PALING DULU: di HP owner (Des 2026) android_vr/ios/android semua
+    // "Requested format is not available", sedangkan `yt-dlp -4 -F` bawaan dapet
+    // 7 format audio. Tanpa ini .play selalu jatuh ke jalur download video (lama).
+    for (const client of [null, ...YT_CLIENTS]) {
+        const YT_EXTRA = `${client ? `--extractor-args "youtube:player_client=${client}" ` : ''}--fragment-retries 3`;
         try {
             await cmd(`yt-dlp ${getYtdlpBase(client !== 'android_vr')} ${YT_EXTRA} -f bestaudio --extract-audio --audio-format mp3 -o "${out}" ${shQ(url)}`);
             if (fs.existsSync(out) && fs.statSync(out).size > 1000) return out;
             // Command sukses tapi file gak ada/kekecilan — kasus ini sebelumnya
             // lolos senyap tanpa jejak, padahal artinya download gagal juga.
-            console.warn(`[dlYTAudio] client=${client}: command sukses tapi file kosong/kekecilan`);
+            console.warn(`[dlYTAudio] client=${client || 'bawaan'}: command sukses tapi file kosong/kekecilan`);
         } catch (e) {
             lastErr = e;
             // PENTING buat debugging: tanpa log ini, error tiap client ketimbun
             // sama error fallback video di bawah, jadi penyebab asli gak keliatan.
-            console.warn(`[dlYTAudio] client=${client} GAGAL: ${(e.message || '').split('\n').filter(Boolean).slice(-2).join(' | ')}`);
+            console.warn(`[dlYTAudio] client=${client || 'bawaan'} GAGAL: ${(e.message || '').split('\n').filter(Boolean).slice(-2).join(' | ')}`);
         }
         try { if (fs.existsSync(out)) fs.unlinkSync(out); } catch {}
     }
@@ -1575,7 +1579,10 @@ function _cocokQuery(q, v) {
 const PLAY_MAX_DETIK = 15 * 60;   // .play/.playfull: lewatin mix/kompilasi berjam-jam
 
 async function findBestYtMatches(q, targetSeconds = null, limit = 3) {
-    const h     = await yts(q);
+    let h       = await yts(q);
+    // yts kadang balikin daftar kosong sesaat (kejadian: ".play indonesia raya"
+    // dibilang gak ketemu, padahal sebelumnya ketemu 3 kandidat) → coba sekali lagi.
+    if (!(h.videos || []).some(v => v.seconds > 0)) { await new Promise(r => setTimeout(r, 1500)); h = await yts(q); }
     let cands   = (h.videos || []).filter(v => v.seconds > 0).slice(0, 15);
     if (!cands.length) return [];
 
@@ -1643,10 +1650,10 @@ async function bestYouTubeMatch(track) {
 // Download audio MP3 dari 1 URL YouTube — dipisah dari downloadTrackAudio
 // supaya .play/.playfull (yang udah punya match dari findBestYtMatch) bisa
 // langsung download tanpa lewat jalur khusus Spotify.
+// Dulu cuma android_vr — sekarang client itu "Requested format is not available",
+// jadi .spotify ikut lewat dlYTAudio (client bawaan dulu, baru cadangan).
 async function downloadAudioFromUrl(url) {
-    const out = tmp('mp3');
-    await cmd(`yt-dlp ${getYtdlpBase(false)} --extractor-args "youtube:player_client=android_vr" -f bestaudio --extract-audio --audio-format mp3 -o "${out}" ${shQ(url)}`);
-    return out;
+    return dlYTAudio(url);
 }
 
 async function downloadTrackAudio(track) {
@@ -1696,70 +1703,6 @@ async function getAudioDuration(audioPath) {
 function ffClamp(s, max) {
     s = String(s || '');
     return s.length > max ? s.slice(0, max - 1).trimEnd() + '…' : s;
-}
-
-// Bikin video MP4 "Now Playing" bergaya music player: album art besar, judul/artis,
-// slider progress + knob yang gerak sinkron ke audio, dan deretan tombol kontrol.
-//
-// PENTING soal "interaktif": tombol-tombol di card ini DIGAMBAR, bukan kontrol
-// beneran — WhatsApp/Baileys gak punya API buat bikin media player custom. Yang
-// bikin bisa play/pause/geser adalah player video BAWAAN WhatsApp waktu videonya
-// ditap. Jadi tampilannya kayak music player, kontrol aslinya punya WA.
-//
-// Semua ikon digambar pakai bentuk geometri (geq/drawbox), BUKAN karakter font,
-// supaya gak bergantung ke font mana yang kebetulan ada di Termux.
-async function buildNowPlayingCard(thumbUrl, title, artist, audioPath, query = '') {
-    const artPath = tmp('jpg');
-    const tr = await axios.get(thumbUrl, { responseType: 'arraybuffer', timeout: 15000 });
-    fs.writeFileSync(artPath, tr.data);
-
-    const dur   = await getAudioDuration(audioPath);
-    const safeDur = dur || 1;
-    const t     = ffEsc(ffClamp(title  || 'Unknown', 28));
-    const a     = ffEsc(ffClamp(artist || '-',       34));
-    const q     = ffEsc(ffClamp(query  || 'search',  30));
-    const tot   = ffEsc(secsToClock(dur));
-
-    // Sumber ikon: lingkaran tombol play, segitiga prev/next, knob slider.
-    // geq bikin alpha mask -> bentuknya presisi tanpa perlu file gambar/font.
-    const srcCircle = `-f lavfi -i "color=c=black:s=80x80,format=rgba,geq=r=255:g=255:b=255:a='if(lte(hypot(X-40\\,Y-40)\\,38)\\,255\\,0)'"`;
-    const srcPrev   = `-f lavfi -i "color=c=black:s=36x40,format=rgba,geq=r=255:g=255:b=255:a='if(lte(abs(Y-20)*36/20\\,X)*lte(X\\,36)\\,255\\,0)'"`;
-    const srcNext   = `-f lavfi -i "color=c=black:s=36x40,format=rgba,geq=r=255:g=255:b=255:a='if(lte(abs(Y-20)*36/20\\,36-X)\\,255\\,0)'"`;
-    const srcKnob   = `-f lavfi -i "color=c=black:s=20x20,format=rgba,geq=r=255:g=255:b=255:a='if(lte(hypot(X-10\\,Y-10)\\,9)\\,255\\,0)'"`;
-
-    // Indeks input: 0=album art, 1=audio, 2=lingkaran, 3=prev, 4=next, 5=knob
-    const progress = `440*min(t/${safeDur}\\,1)`;
-    const fc = [
-        `color=c=0x121212:s=720x900[bg]`,
-        `[bg]drawbox=x=40:y=40:w=640:h=820:color=0x201d24:t=fill[card]`,
-        `[card]drawtext=text='PLAYING FROM SEARCH':fontsize=20:fontcolor=0x9a95a3:x=(w-text_w)/2:y=72[h1]`,
-        `[h1]drawtext=text='${q}':fontsize=30:fontcolor=white:x=(w-text_w)/2:y=100[h2]`,
-        `[0:v]scale=460:460:force_original_aspect_ratio=increase,crop=460:460[art]`,
-        `[h2][art]overlay=130:150[c1]`,
-        `[c1]drawtext=text='${t}':fontsize=32:fontcolor=white:x=140:y=636[t1]`,
-        `[t1]drawtext=text='${a}':fontsize=24:fontcolor=0x9a95a3:x=140:y=682[t2]`,
-        `[t2]drawbox=x=140:y=734:w=440:h=5:color=0x4a4650:t=fill[s1]`,
-        `[s1]drawbox=x=140:y=734:w='${progress}':h=5:color=white:t=fill[s2]`,
-        `[s2][5:v]overlay=x='130+${progress}':y=727[s3]`,
-        `[s3]drawtext=text='%{eif\\:trunc(t/60)\\:d}\\:%{eif\\:mod(t\\,60)\\:d\\:2}':fontsize=20:fontcolor=0xc9c5d0:x=140:y=756[s4]`,
-        `[s4]drawtext=text='${tot}':fontsize=20:fontcolor=0xc9c5d0:x=580-text_w:y=756[s5]`,
-        `[s5][2:v]overlay=320:790[c2]`,
-        `[c2][3:v]overlay=205:810[c3]`,
-        `[c3][4:v]overlay=480:810[c4]`,
-        `[c4]drawbox=x=345:y=806:w=9:h=48:color=0xF57C1F:t=fill,drawbox=x=366:y=806:w=9:h=48:color=0xF57C1F:t=fill[out]`,
-    ].join(';');
-
-    const outPath = tmp('mp4');
-    try {
-        await cmd(
-            `ffmpeg -y -loop 1 -i "${artPath}" -i "${audioPath}" ${srcCircle} ${srcPrev} ${srcNext} ${srcKnob} ` +
-            `-filter_complex "${fc}" -map "[out]" -map 1:a ` +
-            `-c:v libx264 -tune stillimage -c:a aac -b:a 128k -pix_fmt yuv420p -shortest -movflags +faststart "${outPath}"`
-        );
-    } finally {
-        clean(artPath);
-    }
-    return outPath;
 }
 
 // Ekstrak videoId dari objek hasil yts(). Dipisah supaya URL & thumbnail
@@ -3370,7 +3313,7 @@ async function sendInteractive(sock, jid, content, options = {}) {
 //  BAGIAN 3 — KARTU "NOW PLAYING" STATIS
 // ============================================================
 //
-// Layout, warna dan posisi sengaja dibuat identik dengan buildNowPlayingCard()
+// Layout, warna dan posisi sengaja dibuat identik dengan kartu video .play lama
 // yang sudah ada di bot.js (720x900, bg 0x121212, card 0x201d24, art 460x460 di
 // (130,150), tombol pause oranye 0xF57C1F), supaya tampilannya sama dengan
 // screenshot referensi.
@@ -6245,45 +6188,19 @@ async function startBot() {
                 return;
             }
 
-            // ==================== PLAY (cari lagu + kirim "Now Playing" card) ====================
-            // .play = preview 60 detik (ringan), .playfull = full song. Keduanya kirim
-            // VIDEO (bukan audio polos) biar ada cover + bisa langsung dipencet play
-            // di WA — lihat catatan di buildNowPlayingCard soal batas kemampuan ini.
-            // Download lewat downloadFirstWorkingMatch(): dia coba kandidat hasil
-            // search berurutan (skor tertinggi dulu), dan tiap kandidat didownload
-            // pakai dlYTAudio() yang punya fallback multi-client (android_vr → ios
-            // → android → extract dari video). Jadi kalau kandidat #1 diblokir
-            // YouTube (403 dll), otomatis lanjut ke kandidat berikutnya.
-
-            if (lower.startsWith('.playfull ')) {
-                const q = text.slice(10).trim();
-                if (!q) { await balas('💡 *Cara pakai:* `.playfull <judul lagu>`\nContoh: .playfull blue yungkai'); return; }
-                const cdPlayfull = cooldown(senderNum, 'playfull', CD.playfull);
-                if (cdPlayfull) { await balas(tunggu(cdPlayfull)); return; }
-
-                await balas(pick([`🔎 Nyariin *${q}*...`, `🔎 Bentar, lagi nyari *${q}*...`]));
-                let audioPath;
-                try {
-                    const result = await downloadFirstWorkingMatch(q);
-                    if (!result) { await balas('🤷 Lagunya gak ketemu di YouTube. Coba tulis judul sama penyanyinya.'); return; }
-                    const { match } = result;
-                    audioPath = result.audioPath;
-
-                    const cardPath = await buildNowPlayingCard(ytThumbUrl(match), match.title, match.author?.name, audioPath, q);
-                    clean(audioPath); audioPath = null;
-                    await kirimVideo(cardPath, `🎵 *${match.title}*${match.author?.name ? '\n👤 ' + match.author.name : ''}`);
-                } catch (e) {
-                    await balas(gagal(e));
-                } finally {
-                    if (audioPath) clean(audioPath);
-                }
-                return;
-            }
-
-            if (lower.startsWith('.play ')) {
-                const q = text.slice(6).trim();
-                if (!q) { await balas('💡 *Cara pakai:* `.play <judul lagu>`\nContoh: .play blue yungkai'); return; }
-                const cdPlay = cooldown(senderNum, 'play', CD.play);
+            // ==================== PLAY (cari lagu → foto lagu + audio MP3) ====================
+            // .play = cuplikan 60 detik, .playfull = lagu utuh. Dulu dikirim sebagai
+            // VIDEO (cover + audio di-render ffmpeg) — berat & lama di HP. Sekarang:
+            // 1 foto kartu "Now Playing" (1 frame, cepat) + audio MP3 terpisah.
+            // Download lewat downloadFirstWorkingMatch(): kandidat dicoba berurutan
+            // (skor tertinggi dulu), tiap kandidat lewat dlYTAudio() yang punya
+            // fallback multi-client, jadi kalau kandidat #1 diblokir lanjut ke #2.
+            const playFull = lower.startsWith('.playfull ');
+            if (playFull || lower.startsWith('.play ')) {
+                const cmdName = playFull ? 'playfull' : 'play';
+                const q = text.trim().slice(playFull ? 10 : 6).trim();
+                if (!q) { await balas(`💡 *Cara pakai:* \`.${cmdName} <judul lagu>\`\nContoh: .${cmdName} blue yungkai`); return; }
+                const cdPlay = cooldown(senderNum, cmdName, CD[cmdName]);
                 if (cdPlay) { await balas(tunggu(cdPlay)); return; }
 
                 await balas(pick([`🔎 Nyariin *${q}*...`, `🔎 Bentar, lagi nyari *${q}*...`]));
@@ -6294,13 +6211,31 @@ async function startBot() {
                     const { match } = result;
                     fullAudio = result.audioPath;
 
-                    previewAudio = tmp('mp3');
-                    await cmd(`ffmpeg -y -i "${fullAudio}" -t 60 -c copy "${previewAudio}"`);
-                    clean(fullAudio); fullAudio = null;
+                    let audioPath = fullAudio;
+                    if (!playFull) {
+                        previewAudio = tmp('mp3');
+                        await cmd(`ffmpeg -y -i "${fullAudio}" -t 60 -c copy "${previewAudio}"`);
+                        clean(fullAudio); fullAudio = null;
+                        audioPath = previewAudio;
+                    }
+                    let durasi = match.seconds || 0;
+                    try { durasi = (await getAudioDuration(audioPath)) || durasi; } catch {}
 
-                    const cardPath = await buildNowPlayingCard(ytThumbUrl(match), match.title, match.author?.name, previewAudio, q);
-                    clean(previewAudio); previewAudio = null;
-                    await kirimVideo(cardPath, `🎵 *${match.title}*${match.author?.name ? '\n👤 ' + match.author.name : ''}\n> cuplikan 60 detik · lagu utuhnya: .playfull ${q}`);
+                    const artis = match.author?.name || '';
+                    const caption = `🎵 *${match.title}*${artis ? '\n👤 ' + artis : ''}` +
+                        (match.seconds ? `\n⏱️ ${secsToClock(match.seconds)}` : '') +
+                        (playFull ? '' : `\n> cuplikan 60 detik · lagu utuhnya: .playfull ${q}`);
+                    const kartuLagu = await NativeFlow.buildNowPlayingImageSafe({
+                        thumbUrl: ytThumbUrl(match), title: match.title, artist: artis, query: q, durationSec: durasi,
+                    });
+                    if (kartuLagu?.buffer) {
+                        const s = await sock.sendMessage(jidChat, { image: kartuLagu.buffer, caption }, { quoted: msg });
+                        logBot(s);
+                    } else {
+                        await balas(caption);
+                    }
+                    await kirimAudio(audioPath);   // kirimAudio yang hapus file-nya
+                    fullAudio = previewAudio = null;
                 } catch (e) {
                     await balas(gagal(e));
                 } finally {
