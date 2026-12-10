@@ -232,10 +232,6 @@ function clearCache({ isStartup = false } = {}) {
 // "https://x.com/$(rm -rf ~)" bakal dieksekusi shell (command injection).
 const shQ = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
-// Buang karakter yang bisa nembus string shell ber-kutip-dua (" ` $ \) dari
-// teks user yang ditempel ke filter drawtext ffmpeg.
-const shellSafeText = (t) => String(t || '').replace(/["`$\\]/g, '');
-
 // Teks user buat drawtext ffmpeg ditulis ke file sementara lalu dibaca lewat
 // textfile=...:expansion=none. Dengan cara ini teks gak lewat shell maupun parser
 // filter ffmpeg sama sekali, jadi tampil PERSIS seperti yang diketik — dulu teks
@@ -1663,29 +1659,8 @@ async function downloadTrackAudio(track) {
 }
 
 // ============================================================
-//  "NOW PLAYING" CARD VIDEO — dipakai .play / .playfull
+//  HELPER .play / .playfull (durasi, jam, URL/thumbnail YouTube)
 // ============================================================
-// PENTING (biar gak salah paham nanti pas testing): WhatsApp/Baileys gak punya
-// API buat bikin media player custom (gak ada tombol shuffle/prev/next/repeat
-// yang beneran fungsional). Yang bisa dibikin: video MP4 (cover art + audio),
-// yang di WA otomatis dapet tombol play + progress bar BAWAAN WA sendiri saat
-// disentuh. Progress bar hijau & label waktu di gambar di bawah ini cuma
-// dekorasi yang di-burn ke video (animasinya beneran jalan sinkron ke audio,
-// bukan cuma gambar diam), tapi bukan kontrol interaktif.
-
-// Escape teks biar aman masuk ke value drawtext ffmpeg (dibungkus single-quote).
-// Karakter % SENGAJA dibuang (bukan di-double %%) — udah dicoba manual, kalau
-// % ada di teks, drawtext gagal render TANPA error (video jadi blank/nge-hang di
-// filter itu), jadi lebih aman dibuang daripada bikin video korup.
-function ffEsc(s) {
-    return shellSafeText(s)     // judul dari YouTube ikut masuk shell → buang " ` $ \\
-        .replace(/'/g, '’')     // apostrof lurus -> tipografis (apostrof lurus bikin quote ffmpeg pecah)
-        .replace(/\\/g, '')     // buang backslash biar gak nabrak escape di bawah
-        .replace(/%/g, '')      // lihat catatan di atas
-        .replace(/:/g, '\\:')   // escape colon (pemisah opsi filter ffmpeg)
-        .replace(/,/g, '\\,');  // escape koma (pemisah filter dalam chain)
-}
-
 function secsToClock(s) {
     s = Math.max(0, Math.round(s || 0));
     const m = Math.floor(s / 60);
@@ -1696,13 +1671,6 @@ function secsToClock(s) {
 async function getAudioDuration(audioPath) {
     const out = await cmd(`ffprobe -v quiet -show_entries format=duration -of csv=p=0 "${audioPath}"`);
     return parseFloat(out.trim()) || 0;
-}
-
-// Potong teks yang kepanjangan biar gak meluber keluar card.
-// Lebar card teks ~440px; pada fontsize 32 muat ~28 karakter, fontsize 24 ~34 karakter.
-function ffClamp(s, max) {
-    s = String(s || '');
-    return s.length > max ? s.slice(0, max - 1).trimEnd() + '…' : s;
 }
 
 // Ekstrak videoId dari objek hasil yts(). Dipisah supaya URL & thumbnail
