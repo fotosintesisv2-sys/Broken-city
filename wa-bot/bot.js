@@ -1901,10 +1901,16 @@ let historiData = {};   // { [grupJid]: [{ id, t, tipe, aktor, p: [...] }] } uru
 try {
     if (fs.existsSync(HISTORI_FILE)) historiData = JSON.parse(fs.readFileSync(HISTORI_FILE, 'utf8')) || {};
 } catch (e) { console.warn('[histori] data/histori-grup.json rusak, mulai dari kosong:', e.message); historiData = {}; }
-const historiIdx = new Map();   // grupJid → Map(idPesan → detik)
+const historiIdx = new Map();      // grupJid → Map(idPesan → detik)
+// Pesan tertua yang diketahui per grup = patokan buat minta riwayat lama (.histori ambil).
+const historiJangkar = new Map();  // grupJid → { id, fromMe, t }
 try {
-    if (fs.existsSync(HISTORI_IDX_FILE))
-        for (const [g, arr] of Object.entries(JSON.parse(fs.readFileSync(HISTORI_IDX_FILE, 'utf8')) || {})) historiIdx.set(g, new Map(arr));
+    if (fs.existsSync(HISTORI_IDX_FILE)) {
+        const d = JSON.parse(fs.readFileSync(HISTORI_IDX_FILE, 'utf8')) || {};
+        const idx = d.v === 2 ? d.idx || {} : d;   // format lama: langsung { grup: [[id, t]] }
+        for (const [g, arr] of Object.entries(idx)) historiIdx.set(g, new Map(arr));
+        if (d.v === 2) for (const [g, j] of Object.entries(d.jangkar || {})) historiJangkar.set(g, j);
+    }
 } catch (e) { console.warn('[histori] data/histori-idx.json rusak, mulai dari kosong:', e.message); }
 
 function tulisData(file, obj) {
@@ -1919,7 +1925,11 @@ let _idxKotor = false;
 setInterval(() => {
     if (!_idxKotor) return;
     _idxKotor = false;
-    tulisData(HISTORI_IDX_FILE, Object.fromEntries([...historiIdx].map(([g, m]) => [g, [...m]])));
+    tulisData(HISTORI_IDX_FILE, {
+        v: 2,
+        idx: Object.fromEntries([...historiIdx].map(([g, m]) => [g, [...m]])),
+        jangkar: Object.fromEntries(historiJangkar),
+    });
 }, 60 * 1000).unref();
 
 const detikPesan = (m) => {
@@ -1931,16 +1941,21 @@ const detikPesan = (m) => {
 /**
  * Dipanggil buat tiap pesan dari messages.upsert (notify & append) dan
  * messaging-history.set. dariRiwayat = cuma catat perubahan grup, gak index pesan.
+ * Return true kalau ada perubahan grup baru yang kecatat.
  */
 function historiCatat(m, dariRiwayat = false) {
     try {
         const gid = m?.key?.remoteJid;
-        if (!gid || !gid.endsWith('@g.us') || !m.key.id) return;
+        if (!gid || !gid.endsWith('@g.us') || !m.key.id) return false;
         const stub = m.messageStubType;
         const eph = m.message?.protocolMessage?.type === EPHEMERAL_SETTING;
+        if (m.message && !m.message.protocolMessage) {   // chat biasa → calon patokan riwayat
+            const t = detikPesan(m), j = historiJangkar.get(gid);
+            if (!j || t < j.t) { historiJangkar.set(gid, { id: m.key.id, fromMe: !!m.key.fromMe, t }); _idxKotor = true; }
+        }
         if ((stub && HISTORI_KAT[stub]) || eph) {
             const list = historiData[gid] ||= [];
-            if (list.some(e => e.id === m.key.id)) return;   // dobel (notify + append / riwayat)
+            if (list.some(e => e.id === m.key.id)) return false;   // dobel (notify + append / riwayat)
             list.push({
                 id: m.key.id,
                 t: detikPesan(m),
@@ -1953,15 +1968,85 @@ function historiCatat(m, dariRiwayat = false) {
             list.sort((a, b) => a.t - b.t);
             if (list.length > HISTORI_MAX) list.splice(0, list.length - HISTORI_MAX);
             tulisData(HISTORI_FILE, historiData);
-            return;
+            return true;
         }
-        if (dariRiwayat || !m.message || m.message.protocolMessage || m.message.reactionMessage) return;
+        if (dariRiwayat || !m.message || m.message.protocolMessage || m.message.reactionMessage) return false;
         let idx = historiIdx.get(gid);
         if (!idx) historiIdx.set(gid, idx = new Map());
         idx.set(m.key.id, detikPesan(m));
         if (idx.size > HISTORI_IDX) idx.delete(idx.keys().next().value);
         _idxKotor = true;
     } catch (e) { console.warn('[histori] gagal catat:', e.message); }
+    return false;
+}
+
+/**
+ * Info grup dari server WA nyimpen siapa yang TERAKHIR ganti nama & deskripsi
+ * (plus waktunya) dan siapa yang bikin grup — ini bisa diambil walau kejadiannya
+ * sebelum bot nyatet. Dimasukin ke histori kalau belum ada yang sama.
+ */
+function historiDariMeta(gid, meta) {
+    if (!meta) return;
+    const list = historiData[gid] ||= [];
+    const ada = (tipe, t) => list.some(e => e.tipe === tipe && Math.abs(e.t - t) <= 60);
+    const tambah = [];
+    if (meta.creation && !list.some(e => e.tipe === ST.GROUP_CREATE))
+        tambah.push({ id: `meta-buat-${meta.creation}`, t: meta.creation, tipe: ST.GROUP_CREATE, aktor: meta.owner || '', aktorAlt: meta.ownerPn || '', p: [] });
+    if (meta.subjectTime && meta.subjectOwner && !ada(ST.GROUP_CHANGE_SUBJECT, meta.subjectTime) && !(meta.subjectTime === meta.creation))
+        tambah.push({ id: `meta-nama-${meta.subjectTime}`, t: meta.subjectTime, tipe: ST.GROUP_CHANGE_SUBJECT, aktor: meta.subjectOwner, aktorAlt: meta.subjectOwnerPn || '', p: [meta.subject || ''] });
+    if (meta.descTime && meta.descOwner && !ada(ST.GROUP_CHANGE_DESCRIPTION, meta.descTime))
+        tambah.push({ id: `meta-desk-${meta.descId || meta.descTime}`, t: meta.descTime, tipe: ST.GROUP_CHANGE_DESCRIPTION, aktor: meta.descOwner, aktorAlt: meta.descOwnerPn || '', p: meta.desc ? [meta.desc] : [] });
+    if (!tambah.length) return;
+    list.push(...tambah);
+    list.sort((a, b) => a.t - b.t);
+    if (list.length > HISTORI_MAX) list.splice(0, list.length - HISTORI_MAX);
+    tulisData(HISTORI_FILE, historiData);
+}
+
+// ── .histori ambil: minta HP utama nomor bot ngirim chat lama grup ──
+// Pakai sinkron riwayat sesuai permintaan (sock.fetchMessageHistory, sama kayak
+// WA Web pas di-scroll ke atas). Jawabannya datang lewat 'messaging-history.set'
+// (syncType ON_DEMAND) dan pesan sistem perubahan grup di dalamnya ikut dicatat.
+const ON_DEMAND = proto.HistorySync.HistorySyncType.ON_DEMAND;
+const _tungguRiwayat = new Map();   // grupJid → resolve({ pesan, baru })
+
+/** Dipanggil dari listener messaging-history.set. */
+function historiDariRiwayat({ messages, syncType }) {
+    const perGrup = new Map();
+    for (const m of messages || []) {
+        const baru = historiCatat(m, true);
+        const gid = m?.key?.remoteJid;
+        if (!gid?.endsWith('@g.us')) continue;
+        const r = perGrup.get(gid) || { pesan: 0, baru: 0 };
+        r.pesan++; if (baru) r.baru++;
+        perGrup.set(gid, r);
+    }
+    if (syncType !== ON_DEMAND) return;
+    // Permintaan cuma jalan satu-satu (.histori ambil dikunci), jadi jawaban ON_DEMAND
+    // ini punya grup yang lagi ditunggu — walau isinya kosong (riwayatnya udah mentok).
+    for (const [gid, done] of _tungguRiwayat) {
+        _tungguRiwayat.delete(gid);
+        done(perGrup.get(gid) || { pesan: 0, baru: 0 });
+    }
+}
+
+/** Minta riwayat lama grup, maks `putaran` x 50 pesan. */
+async function ambilHistoriLama(sock, gid, putaran) {
+    const hasil = { pesan: 0, baru: 0, putaran: 0, timeout: false };
+    for (let i = 0; i < putaran; i++) {
+        const j = historiJangkar.get(gid);
+        if (!j) break;
+        const tunggu = new Promise((res) => {
+            _tungguRiwayat.set(gid, res);
+            setTimeout(() => { if (_tungguRiwayat.get(gid) === res) { _tungguRiwayat.delete(gid); res(null); } }, 45000);
+        });
+        await sock.fetchMessageHistory(50, { remoteJid: gid, id: j.id, fromMe: j.fromMe }, j.t * 1000);
+        const r = await tunggu;
+        if (!r) { hasil.timeout = true; break; }
+        hasil.putaran++; hasil.pesan += r.pesan; hasil.baru += r.baru;
+        if (!r.pesan || historiJangkar.get(gid)?.id === j.id) break;   // gak ada pesan yang lebih lama lagi
+    }
+    return hasil;
 }
 
 const BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
@@ -1984,7 +2069,7 @@ function teksHistori(e) {
     const orang = () => pesertaHistori(e.p).map(tag).join(', ') || 'seseorang';
     let apa;
     switch (e.tipe) {
-        case ST.GROUP_CREATE:            apa = `bikin grup *"${potong(p0, 60)}"*`; break;
+        case ST.GROUP_CREATE:            apa = p0 ? `bikin grup *"${potong(p0, 60)}"*` : 'bikin grup ini'; break;
         case ST.GROUP_CHANGE_SUBJECT:    apa = `ganti nama grup jadi *"${potong(p0, 80)}"*`; break;
         case ST.GROUP_CHANGE_ICON:       apa = p0 ? 'ganti foto profil grup' : 'hapus foto profil grup'; break;
         case ST.GROUP_CHANGE_DESCRIPTION: apa = p0 ? `ganti deskripsi grup: _"${potong(p0.replace(/\s+/g, ' '), 120)}"_` : 'hapus deskripsi grup'; break;
@@ -4491,6 +4576,7 @@ const MENU_SECTIONS = [
         ['.unmute @user',    'Cabut mute'],
         ['.mutelist',        'Siapa aja yang lagi di-mute'],
         ['.histori [jenis]', 'Siapa ganti nama/foto/deskripsi grup (reply chat = yang deket chat itu)'],
+        ['.histori ambil',   'Tarik riwayat grup yang lama dari HP utama bot (admin)'],
         ['.add <nomor>',     'Masukin member'],
         ['.promote @user',   'Jadiin admin (owner)'],
         ['.demote @user',    'Copot admin (owner)'],
@@ -4785,7 +4871,7 @@ async function startBot() {
     // → buang cache biar status admin & daftar member selalu akurat.
     sock.ev.on('groups.update', (updates) => { for (const u of updates || []) if (u?.id) groupMetaCache.delete(u.id); });
     // Sinkron riwayat (pas bot baru ditautkan) bisa bawa perubahan grup lama → ikut dicatat.
-    sock.ev.on('messaging-history.set', ({ messages }) => { for (const m of messages || []) historiCatat(m, true); });
+    sock.ev.on('messaging-history.set', historiDariRiwayat);
     sock.ev.on('group-participants.update', (u) => { if (u?.id) groupMetaCache.delete(u.id); });
 
     // ── WATCHDOG: deteksi "zombie connection" ──────────────────────
@@ -7780,15 +7866,46 @@ async function startBot() {
             if (/^\.(histori|riwayat)(\s|$)/.test(lower)) {
                 if (!isGroup) { await balas('👥 Ini cuma bisa di grup.'); return; }
                 const arg = lower.split(/\s+/)[1] || '';
-                const kat = arg ? HISTORI_FILTER[arg] : null;
-                if (arg && !kat) {
-                    await balas(caraPakai('.histori [nama/foto/deskripsi/setelan/member/admin]', 'Reply sebuah chat + .histori = perubahan yang paling deket sama waktu chat itu'));
+
+                // .histori ambil [putaran] — tarik chat lama dari HP utama nomor bot
+                if (arg === 'ambil') {
+                    if (!(isOwner || isAdmin)) { await balas('🙅 Ini khusus admin grup'); return; }
+                    if (_tungguRiwayat.size) { await balas('⏳ Lagi ngambil riwayat grup lain, tunggu bentar ya.'); return; }
+                    const cdAmbil = cooldown(jidChat, 'historiambil', 120);
+                    if (cdAmbil) { await balas(tunggu(cdAmbil)); return; }
+                    if (!historiJangkar.get(jidChat)) { await balas('🤷 Belum ada chat grup ini yang kecatat buat patokan. Coba lagi abis ada yang ngechat.'); return; }
+                    const putaran = Math.min(10, Math.max(1, parseInt(lower.split(/\s+/)[2], 10) || 3));
+                    await balas(`⏳ Lagi minta chat lama grup ini ke HP utama nomor bot (${putaran}x50 pesan)... bisa sampai semenit per putaran.`);
+                    try {
+                        const r = await ambilHistoriLama(sock, jidChat, putaran);
+                        const j = historiJangkar.get(jidChat);
+                        if (!r.putaran) {
+                            await balas('🤷 HP utama nomor bot gak jawab permintaan riwayatnya.\n> kemungkinan HP-nya lagi offline, atau WA gak ngizinin buat perangkat tertaut ini');
+                        } else if (!r.pesan) {
+                            await balas(`🤷 HP utama jawab, tapi gak ada chat yang lebih lama lagi${j ? ` dari ${fmtWaktu(j.t)}` : ''}.\n> riwayatnya udah mentok, atau chat lamanya udah kehapus di HP itu`);
+                        } else {
+                            await balas(kartu('AMBIL RIWAYAT', [
+                                `📥 *${r.pesan}* chat lama diterima (${r.putaran} putaran)`,
+                                `🔎 *${r.baru}* perubahan grup baru kecatat`,
+                                j && `⏮ Udah mundur sampai *${fmtWaktu(j.t)}*`,
+                                r.timeout && '⚠️ Putaran terakhir gak dijawab HP utama, berhenti di situ',
+                            ], 'lihat hasilnya pakai .histori · ulangi .histori ambil buat mundur lagi'));
+                        }
+                    } catch (e) { await balas(gagal(e, 'minta riwayat')); }
                     return;
                 }
+
+                const kat = arg ? HISTORI_FILTER[arg] : null;
+                if (arg && !kat) {
+                    await balas(caraPakai('.histori [nama/foto/deskripsi/setelan/member/admin]', 'Reply sebuah chat + .histori = perubahan yang paling deket sama waktu chat itu · admin: .histori ambil = tarik riwayat lama'));
+                    return;
+                }
+                // Nama & deskripsi terakhir + pembuat grup dari info grup server WA (bisa lama).
+                try { historiDariMeta(jidChat, await getGroupMeta(sock, jidChat)); } catch {}
                 const semua = (historiData[jidChat] || []).filter(e => !kat || HISTORI_KAT[e.tipe] === kat);
                 const label = kat ? ` (${kat})` : '';
                 if (!semua.length) {
-                    await balas(`🤷 Belum ada perubahan grup${label} yang kecatat.\n> bot baru nyatet perubahan sejak fitur ini dipasang, yang sebelumnya gak bisa diambil dari WhatsApp`);
+                    await balas(`🤷 Belum ada perubahan grup${label} yang kecatat.\n> admin bisa coba .histori ambil buat narik riwayat lama dari HP utama nomor bot`);
                     return;
                 }
                 const ci = mc.extendedTextMessage?.contextInfo;
