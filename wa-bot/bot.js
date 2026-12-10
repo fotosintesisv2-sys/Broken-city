@@ -83,6 +83,12 @@ const CFG = {
     SS_API_KEY:   env('SS_API_KEY'),                     // screenshotapi.net (.ss metode 1)
     GIPHY_KEY:    env('GIPHY_KEY'),   // .pinvid & .stickerly (developers.giphy.com, gratis)
     PIXABAY_KEY:  env('PIXABAY_KEY'),                    // .img metode 1 (opsional)
+    // .gen — Qwen-Image resmi (Alibaba Model Studio). Key region Singapore.
+    DASHSCOPE_KEY:  env('DASHSCOPE_KEY'),
+    DASHSCOPE_BASE_URL: (env('DASHSCOPE_BASE_URL') || 'https://dashscope-intl.aliyuncs.com').replace(/\/+$/, ''),
+    DASHSCOPE_IMAGE_MODEL: env('DASHSCOPE_IMAGE_MODEL', 'qwen-image-2.0'),
+    // Jatah .gen per orang per hari (owner bebas). Kosong = 5, 0 = tanpa batas.
+    GEN_DAILY_LIMIT: env('GEN_DAILY_LIMIT') === '' ? 5 : Math.max(0, parseInt(env('GEN_DAILY_LIMIT'), 10) || 0),
     // Spotify — TIDAK butuh akun developer / Premium. Cuma batasin jumlah lagu
     // per album/playlist biar gak nge-spam chat & gak kena rate-limit YouTube.
     SPOTIFY_LIST_LIMIT: 20,
@@ -1820,6 +1826,116 @@ function giphyErr(e) {
     if (st === 401 || st === 403) return 'GIPHY_KEY ditolak Giphy (salah / di-banned). Cek lagi key-nya.';
     if (st === 429) return 'Limit Giphy habis, coba lagi nanti.';
     return ffErr(e);
+}
+
+// ============================================================
+//  QWEN-IMAGE (.gen) — Alibaba Model Studio, region Singapore
+// ============================================================
+// API resmi: satu endpoint sinkron buat bikin gambar (cuma teks) dan edit
+// foto (foto + teks), model yang sama. Filter konten Alibaba tetap jalan;
+// kalau ditolak, user dikasih tau terus terang (gak dicoba ngakalin).
+// Dokumen: alibabacloud.com/help/en/model-studio/qwen-image-api
+//          alibabacloud.com/help/en/model-studio/qwen-image-edit-api
+const DASHSCOPE_KEY_MSG =
+    '🔑 Fitur ini butuh DASHSCOPE_KEY di .env, dan sekarang belum diisi.\n\n' +
+    'Cara dapetinnya:\n' +
+    '1. Daftar Alibaba Cloud, buka Model Studio region *Singapore*\n' +
+    '2. Bikin API key (key region Beijing gak bisa dipakai)\n' +
+    '3. Isi DASHSCOPE_KEY=... di .env, terus restart bot';
+
+// Rasio yang bisa ditulis di depan prompt. Total piksel harus 512²–2048².
+const GEN_SIZE = {
+    '1:1': '1536*1536', '16:9': '2048*1152', '9:16': '1152*2048',
+    '4:3': '1728*1296', '3:4': '1296*1728',
+};
+
+// Model Qwen-Image cuma ngerti Inggris & Mandarin, jadi prompt (sering bahasa
+// gaul) diterjemahin + diperjelas dulu. Artinya dijaga persis, gak ditambah.
+const GEN_PROMPT_SYSTEM = [
+    'You rewrite a user\'s image request (often casual Indonesian) into one clear English prompt for an image model.',
+    'Keep the user\'s meaning exactly. Do not add subjects, objects, or details the user did not ask for, and do not drop any.',
+    'Resolve slang and ambiguity into plain descriptive English (subject, action, setting, style).',
+    'If the user is editing a photo, write it as an edit instruction about "the photo", and say to keep everything else unchanged (faces, pose, background) unless the user asked to change it.',
+    'Output only the prompt text, no quotes or explanations, at most 120 words.',
+].join('\n');
+
+async function rapihinPromptGen(prompt, isEdit) {
+    if (!CFG.GROQ_KEY) return prompt;
+    try {
+        const out = stripThink(await groqChat([
+            { role: 'system', content: GEN_PROMPT_SYSTEM },
+            { role: 'user', content: `${isEdit ? 'Edit request for the attached photo' : 'Generate a new image'}: ${prompt}` },
+        ])).replace(/^["'`]+|["'`]+$/g, '').trim();
+        return out || prompt;
+    } catch (e) {
+        console.warn('[gen] gagal rapihin prompt, pakai prompt asli:', e?.message);
+        return prompt;
+    }
+}
+
+/**
+ * Bikin gambar (imgPath kosong) atau edit foto (imgPath = jpg). Return Buffer PNG.
+ * Error API dilempar dengan e.dashCode biar bisa dijelasin ke user.
+ */
+async function qwenImage(prompt, { imgPath = null, size = null } = {}) {
+    const content = [];
+    if (imgPath) content.push({ image: `data:image/jpeg;base64,${fs.readFileSync(imgPath).toString('base64')}` });
+    content.push({ text: prompt });
+    const parameters = { n: 1, prompt_extend: true, watermark: false };
+    if (size) parameters.size = size;   // edit tanpa size = ikut rasio foto aslinya
+    let r;
+    try {
+        r = await axios.post(
+            `${CFG.DASHSCOPE_BASE_URL}/api/v1/services/aigc/multimodal-generation/generation`,
+            { model: CFG.DASHSCOPE_IMAGE_MODEL, input: { messages: [{ role: 'user', content }] }, parameters },
+            { headers: { Authorization: `Bearer ${CFG.DASHSCOPE_KEY}`, 'Content-Type': 'application/json' },
+              timeout: 180000, maxBodyLength: 30 * 1024 * 1024 }
+        );
+    } catch (e) {
+        const d = e.response?.data;
+        if (d?.code) { e.dashCode = d.code; e.dashMsg = d.message || ''; }
+        throw e;
+    }
+    if (r.data?.code) {   // jaga-jaga: error dikirim dengan HTTP 200
+        throw Object.assign(new Error(r.data.message || r.data.code), { dashCode: r.data.code, dashMsg: r.data.message || '' });
+    }
+    const url = (r.data?.output?.choices?.[0]?.message?.content || []).find(c => c.image)?.image;
+    if (!url) throw new Error('respon Qwen-Image gak ada gambarnya');
+    // Link hasil cuma berlaku 24 jam → langsung download.
+    const img = await axios.get(url, { responseType: 'arraybuffer', timeout: 120000 });
+    return Buffer.from(img.data);
+}
+
+/** Error .gen → kalimat buat user. moderasi = true kalau ditolak filter konten. */
+function genErr(e) {
+    const code = e?.dashCode || '';
+    const st = e?.response?.status;
+    if (code === 'DataInspectionFailed')
+        return { moderasi: true, teks: '🙅 Ditolak filter Alibaba: prompt atau fotonya dianggap gak pantas.' };
+    if (code === 'IPInfringementSuspect')
+        return { moderasi: true, teks: '🙅 Ditolak Alibaba: dianggap ngelanggar hak cipta (karakter atau merek terkenal).' };
+    if (code === 'InvalidParameter.DataInspection')
+        return { teks: '❌ Alibaba gagal ngecek fotonya (kelamaan). Coba lagi sebentar.' };
+    if (code === 'InvalidApiKey' || st === 401)
+        return { teks: '🔑 DASHSCOPE_KEY ditolak. Pastikan key-nya dari region *Singapore* dan gak salah ketik, terus restart bot.' };
+    if (/^InvalidImage|InvalidImageFormat|InvalidImageResolution/.test(code))
+        return { teks: '❌ Fotonya gak diterima (kekecilan, kepanjangan, atau formatnya aneh). Coba crop dulu pakai `.imgcrop 1:1`.' };
+    if (code === 'ModelNotFound' || st === 404)
+        return { teks: `❌ Model \`${CFG.DASHSCOPE_IMAGE_MODEL}\` gak ada di akun/region ini. Cek nama model di console Model Studio, isi DASHSCOPE_IMAGE_MODEL di .env.` };
+    if (/quota/i.test(code))
+        return { teks: '⌛ Kuota atau saldo Model Studio habis.' };
+    if (/^Throttling/i.test(code) || st === 429)
+        return { teks: '⏳ Server Qwen lagi kebanyakan permintaan, coba lagi sebentar.' };
+    if (code) return { teks: `❌ Gagal bikin gambar: ${code}${e.dashMsg ? ` (${e.dashMsg.slice(0, 150)})` : ''}.` };
+    return { teks: gagal(e, 'bikin gambar') };
+}
+
+// Jatah .gen per user per hari (in-memory, reset kalau bot restart).
+const _genJatah = new Map();
+function genTerpakai(userId) {
+    const hari = new Date().toDateString();
+    for (const k of _genJatah.keys()) if (!k.startsWith(hari + '|')) _genJatah.delete(k);
+    return { key: `${hari}|${userId}`, n: _genJatah.get(`${hari}|${userId}`) || 0 };
 }
 
 async function screenshotWeb(rawUrl) {
@@ -4076,6 +4192,7 @@ const CD = {
     hd:          15,
     rb:          15,
     toanime:     20,
+    gen:         30,  // .gen — tiap gambar makan kuota Model Studio
 };
 
 // ============================================================
@@ -4147,6 +4264,7 @@ const MENU_SECTIONS = [
         ['.ai <pesan>',      'Ngobrol sama AI (dia inget obrolannya)'],
         ['.rs',              'Hapus ingatan .ai'],
         ['.magi <tanya>',    '3 AI voting + 1 hakim (bisa pakai foto)'],
+        ['.gen <prompt>',    'Bikin gambar, atau edit foto yang direply'],
     ]},
     { key: 'grup', alias: ['group'], icon: '👥', title: 'Grup', note: 'admin/owner', blurb: 'buat admin yang capek ngurus member', items: [
         ['.kick @user',      'Keluarin member'],
@@ -4159,6 +4277,7 @@ const MENU_SECTIONS = [
         ['.setname <teks>',  'Ganti nama grup'],
         ['.setdesc <teks>',  'Ganti deskripsi'],
         ['.antilink on/off', 'Kick otomatis yang kirim link'],
+        ['.gen on/off',      'Nyalain/matiin .gen di grup'],
         ['.antispam on/off', 'Warn otomatis yang spam'],
         ['.warn @user',      'Kasih warn'],
         ['.resetwarn @user', 'Hapus warn'],
@@ -6973,6 +7092,7 @@ async function startBot() {
                     antiLink: false,   // kick kalau kirim link
                     antiSpam: false,   // warn kalau spam
                     maxWarn:  3,       // max warn sebelum kick
+                    gen:      true,    // .gen boleh dipakai
                 };
                 return global.groupSettings[gid];
             };
@@ -7065,6 +7185,80 @@ async function startBot() {
                         }
                     }
                 }
+            }
+
+            // .gen on/off — admin nyalain/matiin .gen di grup ini
+            if (lower === '.gen on' || lower === '.gen off') {
+                if (!isGroup) { await balas('👥 `.gen on/off` cuma buat grup.'); return; }
+                if (!(isOwner || isAdmin)) { await balas('🙅 Yang bisa nyalain/matiin .gen cuma admin grup.'); return; }
+                const gs = getGS(jidChat);
+                gs.gen = lower === '.gen on';
+                await balas(gs.gen ? '🎨 .gen *nyala* di grup ini.' : '🎨 .gen *mati* di grup ini.\n> admin bisa nyalain lagi pakai .gen on');
+                return;
+            }
+
+            // .gen [rasio] <prompt> — bikin gambar pakai Qwen-Image. Kalau ada foto/sticker
+            // (dikirim pakai caption, atau direply), fotonya yang diedit sesuai prompt.
+            const genRaw = /^\.gen(\s|$)/.test(lower) ? text : (/^\.gen(\s|$)/.test(capLow) ? capRaw : null);
+            if (genRaw !== null) {
+                if (isGroup && getGS(jidChat).gen === false) { await balas('🙅 .gen lagi dimatiin admin di grup ini.'); return; }
+                let prompt = genRaw.slice(4).replace(/\s+/g, ' ').trim();
+                let size = null;
+                const rasio = prompt.match(/^(1:1|16:9|9:16|4:3|3:4)(\s+|$)/);
+                if (rasio) { size = GEN_SIZE[rasio[1]]; prompt = prompt.slice(rasio[0].length); }
+                const hasImg = isImage || isQImage || isQSticker;
+                if (!prompt) {
+                    await balas(kartu('GEN GAMBAR 🎨', [
+                        '▸ `.gen <prompt>`  bikin gambar baru',
+                        '▸ reply foto + `.gen <prompt>`  edit fotonya',
+                        '▸ `.gen 16:9 <prompt>`  atur rasio (1:1, 16:9, 9:16, 4:3, 3:4)',
+                        '',
+                        'Contoh:',
+                        '`.gen kucing oren pakai jas, gaya anime`',
+                        '`.gen ganti backgroundnya jadi pantai sore`',
+                    ], 'prompt boleh bahasa Indonesia, nanti aku terjemahin'));
+                    return;
+                }
+                if (prompt.length > 800) { await balas('❌ Prompt-nya kepanjangan, maksimal 800 huruf.'); return; }
+                if (!CFG.DASHSCOPE_KEY) { await balas(DASHSCOPE_KEY_MSG); return; }
+                if (!(isImage || isQImage) && quoted?.stickerMessage?.isAnimated) { await balas('❌ Sticker gerak gak bisa diedit, pakai foto atau sticker diam ya.'); return; }
+                const limit = isOwner ? 0 : CFG.GEN_DAILY_LIMIT;
+                const jatah = genTerpakai(senderNum);
+                if (limit && jatah.n >= limit) { await balas(`⌛ Jatah .gen kamu hari ini udah habis (${limit}x). Besok lagi ya.`); return; }
+                const cdGen = isOwner ? 0 : cooldown(senderNum, 'gen', CD.gen);
+                if (cdGen) { await balas(tunggu(cdGen)); return; }
+
+                const buf = hasImg ? ((await getImageBuffer()) || (await getStickerBuffer())) : null;
+                if (hasImg && !buf) { await balas('❌ Fotonya gagal diambil dari WhatsApp, coba kirim ulang.'); return; }
+                await balas(hasImg ? '⏳ Lagi ngedit fotonya, bisa sampai semenit...' : '⏳ Lagi bikin gambarnya, bisa sampai semenit...');
+                const inp = hasImg ? tmp((isImage || isQImage) ? 'jpg' : 'webp') : null;
+                const jpg = hasImg ? tmp('jpg') : null;
+                const out = tmp('png');
+                try {
+                    if (hasImg) {
+                        // Kecilin ke maks 2048 px & seragamin jadi JPEG (sticker webp juga),
+                        // biar upload base64-nya gak gede.
+                        fs.writeFileSync(inp, buf);
+                        await cmd(`ffmpeg -y -i "${inp}" -vf "scale=w='min(2048,iw)':h='min(2048,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuvj420p" -q:v 3 -frames:v 1 "${jpg}"`);
+                    }
+                    const promptEn = await rapihinPromptGen(prompt, hasImg);
+                    const png = await qwenImage(promptEn, { imgPath: jpg, size: size || (hasImg ? null : GEN_SIZE['1:1']) });
+                    fs.writeFileSync(out, png);
+                    _genJatah.set(jatah.key, jatah.n + 1);
+                    const catatan = promptEn.replace(/\s+/g, ' ');
+                    await kirimGambar(out,
+                        selesai(hasImg ? 'Fotonya udah diedit' : 'Gambarnya jadi') +
+                        `\n> ${catatan.length > 200 ? catatan.slice(0, 200) + '…' : catatan}` +
+                        (limit ? `\n> sisa jatah hari ini: ${limit - jatah.n - 1}x` : ''));
+                } catch (e) {
+                    const { moderasi, teks } = genErr(e);
+                    // Dicatat biar owner bisa lihat siapa yang nyoba (pm2 logs wabot).
+                    if (moderasi) console.warn(`[gen] DITOLAK FILTER (${e.dashCode}) · ${isGroup ? 'grup ' + jidChat : 'chat pribadi'} · ${fmtJidNum(rawSenderJid)} · prompt: ${prompt}`);
+                    else if (e.dashCode) console.warn('[gen]', e.dashCode, e.dashMsg);
+                    clean(out);
+                    await balas(teks);
+                } finally { clean(inp, jpg); }
+                return;
             }
 
             // .antilink on/off — toggle anti-link (admin only)
@@ -7190,7 +7384,8 @@ async function startBot() {
                         `🔗 Anti-link  ${gs.antiLink ? '🟢 nyala' : '⚪ mati'}`,
                         `🛡 Anti-spam  ${gs.antiSpam ? '🟢 nyala' : '⚪ mati'}`,
                         `⚠️ Batas peringatan  *${gs.maxWarn}x*`,
-                    ], 'admin bisa ubah: .antilink on/off · .antispam on/off · .setwarn <n>')
+                        `🎨 .gen  ${gs.gen !== false ? '🟢 nyala' : '⚪ mati'}`,
+                    ], 'admin bisa ubah: .antilink on/off · .antispam on/off · .setwarn <n> · .gen on/off')
                 );
                 return;
             }
