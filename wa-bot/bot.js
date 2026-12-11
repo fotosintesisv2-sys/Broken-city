@@ -1029,7 +1029,10 @@ function getYtdlpBase(useCookies = true) {
         '--concurrent-fragments 2',   // ⬇️ dari 4→2 biar CPU gak overheat di Termux
         '--buffer-size 16K',          // buffer responsif
         '--http-chunk-size 5M',       // ⬇️ dari 10M→5M lebih ringan di HP
-        '--throttled-rate 800K',      // ✅ batesin kecepatan biar gak gas penuh = suhu stabil
+        // --throttled-rate SENGAJA gak dipakai lagi. Dulu dikira "batesin kecepatan",
+        // padahal artinya di yt-dlp: kalau kecepatan di bawah angka itu, anggap
+        // di-throttle lalu ULANG ekstraksi dari awal (tiap ulang = solve JS challenge
+        // lagi). Di 4G HP kecepatan <800K wajar → download bisa muter bermenit-menit.
     ];
     // android_vr TIDAK support cookies — yt-dlp skip total client itu kalau dipaksa,
     // jadi cookies cuma disertain untuk client selain android_vr.
@@ -1742,12 +1745,86 @@ async function dlAudioAnyMethod(url) {
     }
 }
 
+// ── .play cepat ─────────────────────────────────────────────────────────────
+// Diukur di HP owner (Des 2026): `yt-dlp -4 -f bestaudio` polos = 9 dtk, ubah ke
+// MP3 = 6 dtk. Jadi jalur cepat: ambil audio m4a (AAC) langsung — WA muter m4a
+// sama kayak mp3, gak perlu konversi — tanpa cookies & tanpa client paksaan
+// (persis kayak tes yang 9 dtk itu). Lagu yang udah pernah diambil disimpen di
+// data/lagu biar permintaan berikutnya gak download ulang.
+async function dlAudioCepat(url) {
+    const base = tmp('x').slice(0, -2);
+    try {
+        await cmd(`yt-dlp ${getYtdlpBase(false)} --fragment-retries 3 -f "bestaudio[ext=m4a]/bestaudio" -o "${base}.%(ext)s" ${shQ(url)}`);
+        const dir = path.dirname(base), awal = path.basename(base) + '.';
+        const file = fs.readdirSync(dir).filter(f => f.startsWith(awal) && !/\.part$|\.ytdl$/.test(f)).map(f => path.join(dir, f))[0];
+        if (!file || fs.statSync(file).size < 1000) throw new Error('file audio kosong');
+        if (/\.(m4a|mp4|mp3)$/i.test(file)) return file;
+        // Jarang: gak ada m4a (cuma webm/opus) → ubah ke mp3 biar aman diputer di WA.
+        const mp3 = `${base}.mp3`;
+        try { await cmd(`ffmpeg -y -loglevel error -i "${file}" -vn -c:a libmp3lame -q:a 5 "${mp3}"`); } finally { clean(file); }
+        return mp3;
+    } catch (e) {
+        const dir = path.dirname(base), awal = path.basename(base) + '.';
+        try { for (const f of fs.readdirSync(dir)) if (f.startsWith(awal)) clean(path.join(dir, f)); } catch {}
+        throw e;
+    }
+}
+
+const LAGU_CACHE_DIR = path.join(__dirname, 'data', 'lagu');
+const LAGU_CACHE_MAX = 300 * 1024 * 1024;   // ±60–80 lagu utuh; yang paling lama gak diputer dibuang duluan
+
+// Return salinan di tmp (pemanggil boleh hapus) atau null kalau belum ada.
+function ambilLaguCache(id) {
+    for (const ext of ['m4a', 'mp3']) {
+        const src = path.join(LAGU_CACHE_DIR, `${id}.${ext}`);
+        try {
+            if (!fs.existsSync(src)) continue;
+            const out = tmp(ext);
+            fs.copyFileSync(src, out);
+            const now = new Date(); fs.utimesSync(src, now, now);   // tandain baru dipake (LRU)
+            return out;
+        } catch (e) { console.warn('[play] cache lagu gagal dibaca:', e.message); }
+    }
+    return null;
+}
+
+function simpanLaguCache(id, file) {
+    try {
+        fs.mkdirSync(LAGU_CACHE_DIR, { recursive: true });
+        const ext = path.extname(file).slice(1).toLowerCase();
+        if (!['m4a', 'mp3'].includes(ext) || !/^[\w-]{6,20}$/.test(id)) return;
+        const dst = path.join(LAGU_CACHE_DIR, `${id}.${ext}`);
+        fs.copyFileSync(file, dst + '.tmp');
+        fs.renameSync(dst + '.tmp', dst);
+        const isi = fs.readdirSync(LAGU_CACHE_DIR).map(f => {
+            const fp = path.join(LAGU_CACHE_DIR, f); const st = fs.statSync(fp);
+            return { fp, size: st.size, t: st.mtimeMs };
+        }).sort((a, b) => a.t - b.t);
+        let total = isi.reduce((n, x) => n + x.size, 0);
+        for (const x of isi) { if (total <= LAGU_CACHE_MAX) break; clean(x.fp); total -= x.size; }
+    } catch (e) { console.warn('[play] cache lagu gagal disimpen:', e.message); }
+}
+
+// Hasil search disimpen 6 jam (judul yang sama sering diminta berulang di grup).
+const _cariLaguCache = new Map();
+async function cariLagu(q) {
+    const k = q.toLowerCase().replace(/\s+/g, ' ').trim();
+    const c = _cariLaguCache.get(k);
+    if (c && Date.now() - c.t < 6 * 3600 * 1000) return c.list;
+    const list = await findBestYtMatches(q);
+    if (list.length) {
+        _cariLaguCache.set(k, { list, t: Date.now() });
+        if (_cariLaguCache.size > 300) _cariLaguCache.delete(_cariLaguCache.keys().next().value);
+    }
+    return list;
+}
+
 // Cari kandidat (findBestYtMatches) lalu coba download tiap kandidat berurutan
 // sampe ada yang berhasil — dipakai .play/.playfull biar kalau kandidat skor
 // tertinggi ternyata diblokir YouTube (403 dll), otomatis lanjut ke kandidat
 // berikutnya tanpa gagal total / search ulang.
-async function downloadFirstWorkingMatch(q) {
-    const candidates = await findBestYtMatches(q);
+async function downloadFirstWorkingMatch(q, candidates = null) {
+    if (!candidates) candidates = await findBestYtMatches(q);
     if (!candidates.length) return null;
 
     console.log(`[play] "${q}" → ${candidates.length} kandidat: ${candidates.map(c => `${c.title} (${c.url})`).join(' || ')}`);
@@ -1763,10 +1840,20 @@ async function downloadFirstWorkingMatch(q) {
             break;
         }
         const url = ytCanonicalUrl(match);
+        const id  = ytVideoId(match);
+        const hit = ambilLaguCache(id);
+        if (hit) { console.log(`[play] Kandidat #${i + 1} dari cache (${id})`); return { match, audioPath: hit }; }
         console.log(`[play] Coba kandidat #${i + 1}: ${url} (asli dari yts: ${match.url})`);
+        const t0 = Date.now();
         try {
-            const audioPath = await dlAudioAnyMethod(url);
-            console.log(`[play] Kandidat #${i + 1} BERHASIL`);
+            let audioPath;
+            try { audioPath = await dlAudioCepat(url); }
+            catch (e) {
+                console.warn(`[play] jalur cepat gagal (${(e.message || '').split('\n').filter(Boolean).slice(-1)[0]}), pakai jalur cadangan`);
+                audioPath = await dlAudioAnyMethod(url);
+            }
+            console.log(`[play] Kandidat #${i + 1} BERHASIL dalam ${((Date.now() - t0) / 1000).toFixed(1)} dtk`);
+            simpanLaguCache(id, audioPath);
             return { match, audioPath };
         } catch (e) {
             lastErr = e;
@@ -6188,34 +6275,43 @@ async function startBot() {
                 const cdPlay = cooldown(senderNum, cmdName, CD[cmdName]);
                 if (cdPlay) { await balas(tunggu(cdPlay)); return; }
 
-                await balas(pick([`🔎 Nyariin *${q}*...`, `🔎 Bentar, lagi nyari *${q}*...`]));
+                const tMulai = Date.now();
+                const pesanCari = balas(pick([`🔎 Nyariin *${q}*...`, `🔎 Bentar, lagi nyari *${q}*...`]));
                 let fullAudio, previewAudio;
                 try {
-                    const result = await downloadFirstWorkingMatch(q);
+                    const cands = await cariLagu(q);
+                    await pesanCari;
+                    if (!cands.length) { await balas('🤷 Lagunya gak ketemu di YouTube. Coba tulis judul sama penyanyinya.'); return; }
+
+                    // Foto + judul langsung dikirim (±2 dtk), download audio jalan barengan.
+                    const kirimFotoLagu = async (m) => {
+                        const artis = m.author?.name || '';
+                        const caption = `🎵 *${m.title}*${artis ? '\n👤 ' + artis : ''}` +
+                            (m.seconds ? `\n⏱️ ${secsToClock(m.seconds)}` : '') +
+                            (playFull ? '' : `\n> cuplikan 60 detik · lagu utuhnya: .playfull ${q}`);
+                        const foto = await ambilFotoLagu(m);
+                        if (foto) logBot(await sock.sendMessage(jidChat, { image: foto, caption }, { quoted: msg }));
+                        else await balas(caption);
+                    };
+                    const fotoAwal = kirimFotoLagu(cands[0]).catch(e => console.warn('[play] foto gagal:', e.message));
+                    const result = await downloadFirstWorkingMatch(q, cands);
+                    await fotoAwal;
                     if (!result) { await balas('🤷 Lagunya gak ketemu di YouTube. Coba tulis judul sama penyanyinya.'); return; }
                     const { match } = result;
                     fullAudio = result.audioPath;
+                    // Kandidat #1 gagal didownload & kepake kandidat lain → kasih fotonya juga.
+                    if (ytVideoId(match) !== ytVideoId(cands[0])) await kirimFotoLagu(match);
 
                     let audioPath = fullAudio;
                     if (!playFull) {
-                        previewAudio = tmp('mp3');
-                        await cmd(`ffmpeg -y -i "${fullAudio}" -t 60 -c copy "${previewAudio}"`);
+                        previewAudio = tmp(path.extname(fullAudio).slice(1) || 'm4a');
+                        await cmd(`ffmpeg -y -loglevel error -i "${fullAudio}" -t 60 -c copy "${previewAudio}"`);
                         clean(fullAudio); fullAudio = null;
                         audioPath = previewAudio;
                     }
-                    const artis = match.author?.name || '';
-                    const caption = `🎵 *${match.title}*${artis ? '\n👤 ' + artis : ''}` +
-                        (match.seconds ? `\n⏱️ ${secsToClock(match.seconds)}` : '') +
-                        (playFull ? '' : `\n> cuplikan 60 detik · lagu utuhnya: .playfull ${q}`);
-                    const fotoLagu = await ambilFotoLagu(match);
-                    if (fotoLagu) {
-                        const s = await sock.sendMessage(jidChat, { image: fotoLagu, caption }, { quoted: msg });
-                        logBot(s);
-                    } else {
-                        await balas(caption);
-                    }
                     await kirimAudio(audioPath);   // kirimAudio yang hapus file-nya
                     fullAudio = previewAudio = null;
+                    console.log(`[play] "${q}" selesai dalam ${((Date.now() - tMulai) / 1000).toFixed(1)} dtk`);
                 } catch (e) {
                     await balas(gagal(e));
                 } finally {
