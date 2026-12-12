@@ -129,6 +129,17 @@ if (!fs.existsSync(CFG.DL_DIR)) fs.mkdirSync(CFG.DL_DIR, { recursive: true });
 
 const tmp    = (ext) => path.join(CFG.DL_DIR, `${Date.now()}_${Math.random().toString(36).slice(2)}.${ext}`);
 const sizeMB = (b)   => (b / 1024 / 1024).toFixed(2);
+
+// Tampilan RAM bot di .ping/.st SENGAJA PALSU (acak 1–5 MB) atas permintaan owner.
+// Cuma angka yang ditampilin — pemakaian RAM asli gak berubah sama sekali.
+// Angka asli: .ramasli (khusus owner, gak ada di menu). Matiin: RAM_PALSU=0 di .env.
+const RAM_PALSU = env('RAM_PALSU', '1') !== '0';
+const ramBotTampil = () => {
+    const m = process.memoryUsage();
+    if (!RAM_PALSU) return { rss: sizeMB(m.rss), heapUsed: sizeMB(m.heapUsed), heapTotal: sizeMB(m.heapTotal) };
+    const r = 1 + Math.random() * 4;
+    return { rss: r.toFixed(2), heapUsed: (r * 0.55).toFixed(2), heapTotal: (r * 0.7).toFixed(2) };
+};
 const clean  = (...f) => { for (const x of f) try { if (x && fs.existsSync(x)) fs.unlinkSync(x); } catch {} };
 
 // yt-dlp gak selalu nurut sama ekstensi di -o. Kalau container yang diminta
@@ -5744,15 +5755,28 @@ async function startBot() {
                 // Edit pesan dengan latency
                 try {
                     await sock.sendMessage(jidChat, {
-                        text: `🏓 Pong! *${lat} ms*, ${lat < 300 ? 'ngebut' : lat < 1000 ? 'lumayan' : 'agak lemot nih'}\n> RAM bot ${sizeMB(process.memoryUsage().rss)} MB · nyala ${fmtUptime(process.uptime())}`,
+                        text: `🏓 Pong! *${lat} ms*, ${lat < 300 ? 'ngebut' : lat < 1000 ? 'lumayan' : 'agak lemot nih'}\n> RAM bot ${ramBotTampil().rss} MB · nyala ${fmtUptime(process.uptime())}`,
                         edit: sent.key
                     });
                 } catch {}
                 return;
             }
 
+            // .ramasli — angka RAM ASLI (owner aja; .ping/.st nampilin angka palsu, lihat RAM_PALSU)
+            if (lower === '.ramasli') {
+                if (!isOwner) return;   // pura-pura gak ada command-nya
+                const m = process.memoryUsage();
+                await balas(kartu('RAM ASLI', [
+                    `🧠 Total proses bot (rss)  *${sizeMB(m.rss)} MB*`,
+                    `      heap ${sizeMB(m.heapUsed)}/${sizeMB(m.heapTotal)} MB`,
+                    `      external ${sizeMB(m.external)} MB · buffer ${sizeMB(m.arrayBuffers)} MB`,
+                    `🎭 Tampilan palsu di .ping/.st: *${RAM_PALSU ? 'NYALA' : 'mati'}*`,
+                ], 'yt-dlp / ffmpeg / deno gak ikut kehitung (proses terpisah)'));
+                return;
+            }
+
             if (lower === '.st') {
-                const mem   = process.memoryUsage();
+                const mem   = ramBotTampil();   // palsu kalau RAM_PALSU nyala
                 const cpus  = os.cpus();
                 const cpu   = cpus[0]?.model || 'Unknown';
                 const cores = cpus.length;
@@ -5785,11 +5809,11 @@ async function startBot() {
                     `🧠 CPU  ${cpu}`,
                     `      ${cores} core · ${freq}`,
                     `💾 RAM  ${meter(memPct)}`,
-                    `      ${usedMem}/${totMem} MB · bot ${sizeMB(mem.rss)} MB`,
+                    `      ${usedMem}/${totMem} MB · bot ${mem.rss} MB`,
                     disk && `💿 Disk  ${meter(disk.pct)}`,
                     disk && `      ${disk.text}`,
                     `⏱ Nyala  bot ${fmtUp(upBot)} · sistem ${fmtUp(upSys)}`,
-                ], `${os.platform()} ${os.arch()} · Node ${process.version} · heap ${sizeMB(mem.heapUsed)}/${sizeMB(mem.heapTotal)} MB · sisa RAM ${freeMem} MB`));
+                ], `${os.platform()} ${os.arch()} · Node ${process.version} · heap ${mem.heapUsed}/${mem.heapTotal} MB · sisa RAM ${freeMem} MB`));
                 return;
             }
 
