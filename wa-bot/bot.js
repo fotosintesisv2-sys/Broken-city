@@ -130,15 +130,15 @@ if (!fs.existsSync(CFG.DL_DIR)) fs.mkdirSync(CFG.DL_DIR, { recursive: true });
 const tmp    = (ext) => path.join(CFG.DL_DIR, `${Date.now()}_${Math.random().toString(36).slice(2)}.${ext}`);
 const sizeMB = (b)   => (b / 1024 / 1024).toFixed(2);
 
-// Tampilan RAM bot di .ping/.st SENGAJA PALSU (acak 1–5 MB) atas permintaan owner.
-// Cuma angka yang ditampilin — pemakaian RAM asli gak berubah sama sekali.
-// Angka asli: .ramasli (khusus owner, gak ada di menu). Matiin: RAM_PALSU=0 di .env.
-const RAM_PALSU = env('RAM_PALSU', '1') !== '0';
+// Tampilan memori di .ping/.st bisa diatur file lokal opsional data/tampilan.js
+// (folder data/ gak ikut repo). Gak ada file itu → angka asli process.memoryUsage().
+let _tampilanLokal = null;
+try { _tampilanLokal = require(path.join(__dirname, 'data', 'tampilan.js')); }
+catch (e) { if (e.code !== 'MODULE_NOT_FOUND') console.warn('[tampilan] data/tampilan.js error:', e.message); }
 const ramBotTampil = () => {
     const m = process.memoryUsage();
-    if (!RAM_PALSU) return { rss: sizeMB(m.rss), heapUsed: sizeMB(m.heapUsed), heapTotal: sizeMB(m.heapTotal) };
-    const r = 1 + Math.random() * 4;
-    return { rss: r.toFixed(2), heapUsed: (r * 0.55).toFixed(2), heapTotal: (r * 0.7).toFixed(2) };
+    const asli = { rss: sizeMB(m.rss), heapUsed: sizeMB(m.heapUsed), heapTotal: sizeMB(m.heapTotal) };
+    try { return (_tampilanLokal?.ram && _tampilanLokal.ram(m)) || asli; } catch { return asli; }
 };
 const clean  = (...f) => { for (const x of f) try { if (x && fs.existsSync(x)) fs.unlinkSync(x); } catch {} };
 
@@ -5762,21 +5762,20 @@ async function startBot() {
                 return;
             }
 
-            // .ramasli — angka RAM ASLI (owner aja; .ping/.st nampilin angka palsu, lihat RAM_PALSU)
-            if (lower === '.ramasli') {
-                if (!isOwner) return;   // pura-pura gak ada command-nya
+            // Detail memori asli (owner). Nama command diatur di data/tampilan.js (cmdDetail).
+            if (_tampilanLokal?.cmdDetail && lower === _tampilanLokal.cmdDetail) {
+                if (!isOwner) return;
                 const m = process.memoryUsage();
-                await balas(kartu('RAM ASLI', [
-                    `🧠 Total proses bot (rss)  *${sizeMB(m.rss)} MB*`,
+                await balas(kartu('MEMORI BOT', [
+                    `🧠 Total proses (rss)  *${sizeMB(m.rss)} MB*`,
                     `      heap ${sizeMB(m.heapUsed)}/${sizeMB(m.heapTotal)} MB`,
                     `      external ${sizeMB(m.external)} MB · buffer ${sizeMB(m.arrayBuffers)} MB`,
-                    `🎭 Tampilan palsu di .ping/.st: *${RAM_PALSU ? 'NYALA' : 'mati'}*`,
                 ], 'yt-dlp / ffmpeg / deno gak ikut kehitung (proses terpisah)'));
                 return;
             }
 
             if (lower === '.st') {
-                const mem   = ramBotTampil();   // palsu kalau RAM_PALSU nyala
+                const mem   = ramBotTampil();
                 const cpus  = os.cpus();
                 const cpu   = cpus[0]?.model || 'Unknown';
                 const cores = cpus.length;
