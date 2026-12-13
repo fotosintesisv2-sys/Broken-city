@@ -4725,8 +4725,7 @@ const MENU_SECTIONS = [
         ['.tcl <kata>',      'Cari video TikTok'],
     ]},
     { key: 'sticker', alias: ['stiker', 's'], icon: '🖼', title: 'Sticker', blurb: 'termasuk yang bisa ngomong', items: [
-        ['.s',               'Foto jadi sticker kotak penuh'],
-        ['.s full',          'Foto jadi sticker utuh (gak dipotong)'],
+        ['.s',               'Foto jadi sticker'],
         ['.vs',              'Video/GIF jadi sticker gerak'],
         ['.sv [detik]',      'Video jadi sticker *bersuara* (maks 30 detik)'],
         ['.svkotak [detik]', 'Kayak .sv, tapi kotak penuh (video dipotong tengahnya)'],
@@ -6751,20 +6750,15 @@ async function startBot() {
 
             // ==================== IMAGE/STICKER ====================
 
-            // .s = kotak penuh (bagian tengah foto dipotong, kayak .svkotak).
-            // .s full = cara lama: foto utuh, sisa kotaknya transparan.
-            const sFull = lower === '.s full' || capLow === '.s full';
-            if (lower === '.s' || capLow === '.s' || sFull) {
-                const vf = sFull
-                    ? 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000'
-                    : 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512';
+            if (lower === '.s' || capLow === '.s') {
                 await editVideo({
                     buf: await getImageBuffer(),
                     inExt: 'jpg', outExt: 'webp',
                     missingMsg: '📎 Kirim atau reply gambar, terus ketik .s',
                     busyMsg: '⏳ Lagi bikin sticker...',
                     ffmpegCmd: (inp, out) =>
-                        `ffmpeg -i "${inp}" -vcodec libwebp -vf "${vf}" -compression_level 6 -q:v 80 "${out}" -y`,
+                        `ffmpeg -i "${inp}" -vcodec libwebp -vf "scale=512:512:force_original_aspect_ratio=decrease,` +
+                        `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -compression_level 6 -q:v 80 "${out}" -y`,
                     send: (out) => kirimSticker(out),
                 });
                 return;
