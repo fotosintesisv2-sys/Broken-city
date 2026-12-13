@@ -765,6 +765,9 @@ function jarvisErr(e) {
         : st === 503 ? 'GPU lagi dipakai / model belum siap'
         : st === 504 ? 'jawabannya kelamaan (>115 dtk)'
         : st === 404 ? 'JARVIS_URL salah'
+        : st === 405 ? 'JARVIS di laptop belum punya fitur gambar (update/restart JARVIS)'
+        : st === 400 ? 'request ditolak JARVIS'
+        : st === 502 ? 'JARVIS/PolyStrata di laptop gak jalan'
         : st ? `HTTP ${st}`
         : e.code === 'ECONNABORTED' ? 'timeout'
         : e.code === 'ENOTFOUND' ? 'alamat gak ketemu (Tailscale/DNS?)'
@@ -782,22 +785,74 @@ async function _jarvisPost(messages) {
     return out;
 }
 
-function jarvisChat(messages) {
+// Semua request ke JARVIS (chat & gambar) lewat satu antrean: laptop cuma
+// ngerjain satu per satu, dan selama bikin gambar model chat-nya berhenti.
+function _jarvisAntrekan(kerja) {
     if (_jarvisAntre >= JARVIS_ANTRE_MAX) {
         const e = new Error('antrean bot penuh'); e.code = 'ANTRE_PENUH'; return Promise.reject(e);
     }
     _jarvisAntre++;
-    const jalan = _jarvisRantai.then(async () => {
-        try { return await _jarvisPost(messages); }
-        catch (e) {
-            // 503 = GPU sibuk / model belum siap → doc nyaranin coba lagi 5–10 dtk.
-            if (e.response?.status !== 503) throw e;
-            await new Promise(r => setTimeout(r, 7000));
-            return _jarvisPost(messages);
-        }
-    });
+    const jalan = _jarvisRantai.then(kerja);
     _jarvisRantai = jalan.catch(() => {}).finally(() => { _jarvisAntre--; });
     return jalan;
+}
+
+// 503 = GPU sibuk / model belum siap → doc nyaranin coba lagi 5–10 dtk.
+async function _jarvisUlang503(fn) {
+    try { return await fn(); }
+    catch (e) {
+        if (e.response?.status !== 503) throw e;
+        await new Promise(r => setTimeout(r, 7000));
+        return fn();
+    }
+}
+
+function jarvisChat(messages) {
+    return _jarvisAntrekan(() => _jarvisUlang503(() => _jarvisPost(messages)));
+}
+
+// .agif — POST /v1/images/generations (PANDUAN-BOT-WA.md dari owner):
+// body {prompt (3–4000, paling bagus bahasa Inggris), size}, jawaban
+// data[0].b64_json (PNG). ±60 dtk buat 1024x1024 → timeout ≥300 dtk.
+// API-nya cuma BIKIN gambar (gak ada endpoint edit): kalau user kirim foto,
+// JARVIS ngeliat fotonya lalu nulis prompt buat gambar baru.
+const JARVIS_GAMBAR_TIMEOUT_MS = 300000;
+const JARVIS_UKURAN = { '1:1': '1024x1024', '9:16': '768x1344', '16:9': '1344x768', '3:4': '896x1152', '4:3': '1152x896' };
+const JARVIS_PROMPT_SYS = 'Tulis ulang permintaan gambar dari user sebagai SATU prompt bahasa Inggris yang detail ' +
+    '(subjek, gaya, cahaya, warna, komposisi; teks yang harus muncul di gambar ditulis dalam tanda kutip). ' +
+    'Kalau ada foto, jelaskan isi foto itu di prompt lalu terapkan perubahan yang diminta user. ' +
+    'Jawab promptnya saja, tanpa penjelasan, tanpa pembuka.';
+
+function _rapihinPromptJarvis(t) {
+    return String(t || '').trim()
+        .replace(/^(prompt|english prompt)\s*:\s*/i, '')
+        .replace(/^["'`]+|["'`]+$/g, '')
+        .trim().slice(0, 4000);
+}
+
+function jarvisGambar(permintaan, size, imgB64 = null) {
+    return _jarvisAntrekan(async () => {
+        const isi = imgB64
+            ? [{ type: 'text', text: permintaan }, { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imgB64}` } }]
+            : permintaan;
+        let prompt = permintaan;
+        try {
+            prompt = _rapihinPromptJarvis(await _jarvisUlang503(() =>
+                _jarvisPost([{ role: 'system', content: JARVIS_PROMPT_SYS }, { role: 'user', content: isi }])));
+        } catch (e) {
+            if (imgB64 || e.response?.status === 401) throw e;   // tanpa deskripsi foto, gambarnya gak bakal nyambung
+            console.warn('[agif] nulis prompt gagal, pakai teks asli:', jarvisErr(e));
+        }
+        if (prompt.length < 3) prompt = permintaan;
+        const r = await _jarvisUlang503(() => axios.post(`${CFG.JARVIS_URL}/images/generations`,
+            { prompt, size },
+            { headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CFG.JARVIS_KEY}` },
+              timeout: JARVIS_GAMBAR_TIMEOUT_MS, maxContentLength: 50 * 1024 * 1024 }));
+        const b64 = r.data?.data?.[0]?.b64_json;
+        const buf = b64 ? Buffer.from(b64, 'base64') : null;
+        if (!buf || buf.length < 1000) throw new Error('JARVIS gak ngirim gambar');
+        return { buf, prompt, seed: r.data.data[0].seed };
+    });
 }
 
 // ============================================================
@@ -4642,6 +4697,7 @@ const CD = {
     toanime:     20,
     gen:         30,  // .gen — tiap gambar makan kuota Model Studio
     agi:          5,
+    agif:        60,  // .agif — tiap gambar ±1 menit GPU laptop
 };
 
 // ============================================================
@@ -4716,6 +4772,7 @@ const MENU_SECTIONS = [
         ['.gen <prompt>',    'Bikin gambar, atau edit foto yang direply'],
         ['.agi <pesan>',     'Ngobrol sama JARVIS (AI lokal, bisa pakai foto)'],
         ['.agi reset',       'Hapus ingatan .agi'],
+        ['.agif <prompt>',   'JARVIS bikin gambar (bisa pakai foto, ±1 menit)'],
     ]},
     { key: 'grup', alias: ['group'], icon: '👥', title: 'Grup', note: 'admin/owner', blurb: 'buat admin yang capek ngurus member', items: [
         ['.kick @user',      'Keluarin member'],
@@ -7356,6 +7413,54 @@ async function startBot() {
                     await balas('🤖 JARVIS lagi sibuk' + (isOwner ? `\n> ${why}` : ''));
                 } finally {
                     sock.sendPresenceUpdate('paused', jidChat).catch(() => {});
+                }
+                return;
+            }
+
+            // .agif → JARVIS bikin gambar (bisa pakai foto sebagai acuan). ±1 menit.
+            if (/^\.agif(\s|$)/.test(lower)) {
+                let sisa = text.trim().slice(5).trim();
+                const adaFoto = isImage || isQImage;
+                let rasio = '1:1';
+                const mR = sisa.match(/^(1:1|9:16|16:9|3:4|4:3)(\s+|$)/);
+                if (mR) { rasio = mR[1]; sisa = sisa.slice(mR[0].length).trim(); }
+                if (!sisa) {
+                    await balas(caraPakai('.agif [rasio] <mau gambar apa>', [
+                        '> contoh: .agif kucing oren pakai helm astronot di bulan',
+                        '> rasio: 1:1 (default) · 9:16 · 16:9 · 3:4 · 4:3',
+                        '> bisa kirim/reply foto: JARVIS ngeliat fotonya lalu bikin gambar baru',
+                        '> lama: ±1 menit',
+                    ].join('\n')));
+                    return;
+                }
+                if (!CFG.JARVIS_URL || !CFG.JARVIS_KEY) {
+                    await balas(isOwner ? '⚙️ JARVIS belum diset. Isi `JARVIS_URL` sama `JARVIS_KEY` di file `.env`, terus `pm2 restart wabot`.' : '❌ JARVIS belum diaktifin sama owner.');
+                    return;
+                }
+                const cdAgif = cooldown(senderNum, 'agif', CD.agif);
+                if (cdAgif) { await balas(tunggu(cdAgif)); return; }
+
+                let imgB64 = null;
+                if (adaFoto) {
+                    let buf = null;
+                    try { buf = await getImageBuffer(); } catch (e) { console.warn('[agif] gagal ambil foto:', e?.message); }
+                    if (!buf || buf.length < 100) { await balas('❌ Fotonya gagal diambil, coba kirim ulang.'); return; }
+                    imgB64 = buf.toString('base64');
+                }
+                await balas('🎨 JARVIS lagi gambar, biasanya *±1 menit* (lebih lama kalau lagi antre).\n> selama ngegambar, .agi juga ikut nunggu');
+                try {
+                    const t0 = Date.now();
+                    const { buf } = await jarvisGambar(sisa, JARVIS_UKURAN[rasio], imgB64);
+                    const s = await sock.sendMessage(jidChat, {
+                        image: buf,
+                        caption: `🎨 Nih gambarnya\n> JARVIS · ${rasio} · ${Math.round((Date.now() - t0) / 1000)} dtk` +
+                            (imgB64 ? '\n> gambar baru berdasarkan fotomu, bukan edit langsung' : ''),
+                    }, { quoted: msg });
+                    logBot(s);
+                } catch (e) {
+                    const why = e.code === 'ANTRE_PENUH' ? e.message : jarvisErr(e);
+                    console.warn('[agif] gagal:', why);
+                    await balas('🤖 JARVIS lagi sibuk' + (isOwner ? `\n> ${why}` : ''));
                 }
                 return;
             }
