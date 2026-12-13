@@ -4726,6 +4726,8 @@ const MENU_SECTIONS = [
     ]},
     { key: 'sticker', alias: ['stiker', 's'], icon: '🖼', title: 'Sticker', blurb: 'termasuk yang bisa ngomong', items: [
         ['.s',               'Foto jadi sticker kotak (ditarik, gak dipotong)'],
+        ['.s gepeng',        'Sama kayak .s: foto ditarik jadi kotak'],
+        ['.s crop',          'Foto dipotong tengahnya jadi kotak (gak gepeng)'],
         ['.s full',          'Foto jadi sticker sesuai bentuk aslinya'],
         ['.vs',              'Video/GIF jadi sticker gerak'],
         ['.sv [detik]',      'Video jadi sticker *bersuara* (maks 30 detik)'],
@@ -6751,13 +6753,18 @@ async function startBot() {
 
             // ==================== IMAGE/STICKER ====================
 
-            // .s = foto ditarik pas kotak 512x512 (utuh, gak dipotong, boleh gepeng).
+            // .s / .s gepeng = foto ditarik pas kotak 512x512 (utuh, boleh gepeng).
+            // .s crop = dipotong tengahnya jadi kotak (gak gepeng, pinggir kebuang).
             // .s full = foto utuh sesuai proporsi, sisa kotaknya transparan.
-            const sFull = lower === '.s full' || capLow === '.s full';
-            if (lower === '.s' || capLow === '.s' || sFull) {
-                const vf = sFull
-                    ? 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000'
-                    : 'scale=512:512,setsar=1';
+            const S_MODE_VF = {
+                '.s': 'scale=512:512,setsar=1',
+                '.s gepeng': 'scale=512:512,setsar=1',
+                '.s crop': 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1',
+                '.s full': 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000',
+            };
+            const sKey = Object.hasOwn(S_MODE_VF, lower) ? lower : (Object.hasOwn(S_MODE_VF, capLow) ? capLow : null);
+            if (sKey) {
+                const vf = S_MODE_VF[sKey];
                 await editVideo({
                     buf: await getImageBuffer(),
                     inExt: 'jpg', outExt: 'webp',
