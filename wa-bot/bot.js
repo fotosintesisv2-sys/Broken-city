@@ -617,20 +617,6 @@ function normNum(jidOrNum) {
     return n;
 }
 
-// ============================================================
-//  ANTI-BUG — deteksi pesan bug WA (virtex, teks raksasa, mention ribuan, dll)
-// ============================================================
-// Pesan bug biasanya isinya ekstrem: puluhan ribu karakter, ribuan karakter
-// penumpuk/tak terlihat (combining mark, zero-width, RTL), mention ribuan orang,
-// struktur pesan bersarang sangat dalam, atau ukuran protobuf ratusan KB.
-// Pesan normal gak pernah nyentuh batas di bawah ini (batas teks WA sendiri
-// 65.536 karakter; grup maksimal 1.024 anggota).
-const { deteksiBug } = require('./antibug');   // aturan sama dipakai penjaga.js
-
-// Laporan ke owner dibatasi: 1x per pengirim per 10 menit.
-const _bugLapor = new Map();
-const BUG_LAPOR_JEDA_MS = 10 * 60 * 1000;
-
 // Validasi ringan: cek argumen kelihatan kayak URL beneran sebelum dilempar
 // ke API/yt-dlp — biar typo kasih pesan jelas, bukan error mentah dari API.
 function isValidUrl(str) {
@@ -4807,7 +4793,6 @@ const MENU_SECTIONS = [
         ['.setname <teks>',  'Ganti nama grup'],
         ['.setdesc <teks>',  'Ganti deskripsi'],
         ['.antilink on/off', 'Kick otomatis yang kirim link'],
-        ['.antibug on/off',  'Hapus pesan bug & keluarin pengirimnya'],
         ['.gen on/off',      'Nyalain/matiin .gen di grup'],
         ['.antispam on/off', 'Warn otomatis yang spam'],
         ['.warn @user',      'Kasih warn'],
@@ -5304,50 +5289,6 @@ async function startBot() {
             const ownerNum  = normNum(CFG.OWNER_NUMBER);
             const ownerLidNum = CFG.OWNER_LID ? normNum(CFG.OWNER_LID) : '';
             const isOwner   = !!ownerNum && senderNum === ownerNum || !!ownerLidNum && senderNum === ownerLidNum;
-            // ── ANTI-BUG ─────────────────────────────────────────────────
-            // Paling awal (sebelum cek admin, command, dll) biar pesan bug gak
-            // sempat diproses. DM: pengirim diblokir. Grup (kalau .antibug on,
-            // default nyala): pesan dihapus & pengirim dikeluarin kalau bot admin.
-            // Owner & pesan bot sendiri gak dicek.
-            if (!msg.key.fromMe && !isOwner) {
-                const alasanBug = deteksiBug(mc);
-                if (alasanBug) {
-                    const grupAktif = !isGroup || global.groupSettings?.[jidChat]?.antiBug !== false;
-                    console.warn(`🛡 [antibug] ${fmtJidNum(rawSenderJid)} di ${jidChat}: ${alasanBug}${grupAktif ? '' : ' (antibug grup mati)'}`);
-                    if (!grupAktif) return;   // tetap gak diproses, cuma gak ditindak
-                    const tindakan = [];
-                    if (isGroup) {
-                        const pengirimAdmin = await isSenderAdmin(sock, jidChat, rawSenderJid).catch(() => false);
-                        if (await botAdminDi(sock, jidChat)) {
-                            await sock.sendMessage(jidChat, { delete: msg.key })
-                                .then(() => tindakan.push('pesan dihapus'))
-                                .catch(e => console.warn('[antibug] gagal hapus', e?.message));
-                            if (!pengirimAdmin) {
-                                await groupAct(sock, jidChat, [rawSenderJid], 'remove')
-                                    .then(() => tindakan.push('pengirim dikeluarin'))
-                                    .catch(e => console.warn('[antibug] gagal kick', e?.message));
-                            }
-                        } else tindakan.push('bot bukan admin, gak bisa hapus');
-                    } else {
-                        await sock.updateBlockStatus(rawSenderJid, 'block')
-                            .then(() => tindakan.push('pengirim diblokir'))
-                            .catch(e => console.warn('[antibug] gagal blokir', e?.message));
-                    }
-                    const kunciLapor = `${jidChat}|${senderNum}`;
-                    const terakhir = _bugLapor.get(kunciLapor) || 0;
-                    if (ownerNum && Date.now() - terakhir > BUG_LAPOR_JEDA_MS) {
-                        _bugLapor.set(kunciLapor, Date.now());
-                        if (_bugLapor.size > 500) _bugLapor.delete(_bugLapor.keys().next().value);
-                        sock.sendMessage(`62${ownerNum}@s.whatsapp.net`, { text: kartu('🛡 ANTI-BUG', [
-                            `👤 Pengirim  ${fmtJidNum(rawSenderJid)}`,
-                            `💬 Di  ${isGroup ? 'grup ' + jidChat : 'chat pribadi'}`,
-                            `⚠️ Ciri  ${alasanBug}`,
-                            `✅ Tindakan  ${tindakan.join(', ') || '-'}`,
-                        ]) }).catch(e => console.warn('[antibug] gagal lapor owner', e?.message));
-                    }
-                    return;
-                }
-            }
             // ── MUTE MEMBER: hapus pesan orang yang di-.mute ──────────
             // Sengaja sebelum await apa pun (cek admin dll) biar pesannya cepet ilang.
             // Command dari orang yang di-mute juga gak dijalanin.
@@ -7872,7 +7813,6 @@ async function startBot() {
                     antiSpam: false,   // warn kalau spam
                     maxWarn:  3,       // max warn sebelum kick
                     gen:      true,    // .gen boleh dipakai
-                    antiBug:  true,    // hapus pesan bug & keluarin pengirimnya
                 };
                 return global.groupSettings[gid];
             };
@@ -8049,16 +7989,6 @@ async function startBot() {
                 return;
             }
 
-            // .antibug on/off — toggle anti-bug di grup (admin only). DM selalu nyala.
-            if ((lower === '.antibug on' || lower === '.antibug off') && isGroup && (isOwner || isAdmin)) {
-                const gs = getGS(jidChat);
-                gs.antiBug = lower.endsWith('on');
-                await balas(gs.antiBug
-                    ? '🛡 Anti-bug *nyala*.\n> pesan bug (virtex, teks raksasa, mention ribuan) dihapus & pengirimnya dikeluarin. Bot harus admin.'
-                    : '🛡 Anti-bug *mati*.\n> pesan bug tetap gak diproses bot, tapi gak dihapus.');
-                return;
-            }
-
             // .antispam on/off — toggle anti-spam (admin only)
             if ((lower === '.antispam on' || lower === '.antispam off') && isGroup && (isOwner || isAdmin)) {
                 const gs  = getGS(jidChat);
@@ -8173,10 +8103,9 @@ async function startBot() {
                     kartu('SETELAN GRUP', [
                         `🔗 Anti-link  ${gs.antiLink ? '🟢 nyala' : '⚪ mati'}`,
                         `🛡 Anti-spam  ${gs.antiSpam ? '🟢 nyala' : '⚪ mati'}`,
-                        `🧯 Anti-bug  ${gs.antiBug !== false ? '🟢 nyala' : '⚪ mati'}`,
                         `⚠️ Batas peringatan  *${gs.maxWarn}x*`,
                         `🎨 .gen  ${gs.gen !== false ? '🟢 nyala' : '⚪ mati'}`,
-                    ], 'admin bisa ubah: .antilink on/off · .antispam on/off · .antibug on/off · .setwarn <n> · .gen on/off')
+                    ], 'admin bisa ubah: .antilink on/off · .antispam on/off · .setwarn <n> · .gen on/off')
                 );
                 return;
             }
