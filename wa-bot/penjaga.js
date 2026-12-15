@@ -10,6 +10,10 @@
 //                    dikeluarin (kecuali dia admin); kalau bukan admin →
 //                    pesan dihapus "untuk saya"
 //   - laporan dikirim ke chat "pesan ke diri sendiri" owner
+// Pas baru ditautkan, WA ngirim riwayat chat terbaru ke perangkat ini. Riwayat
+// itu ikut di-scan, jadi pesan bug yang UDAH ada juga dihapus (aturan sama).
+// Yang bisa ke-scan cuma riwayat yang dikirim WA (chat & pesan terbaru),
+// bukan semua chat dari awal.
 //
 // BATASAN: pesan tetap sampai ke HP duluan (WA ngirim ke semua perangkat
 // sekaligus), jadi ini gak bisa nyegah HP nge-lag/crash pas pesannya masuk.
@@ -31,6 +35,7 @@ const {
     Browsers,
     isJidBroadcast,
     jidNormalizedUser,
+    proto,
 } = require('baileys');
 const { Boom } = require('@hapi/boom');
 const pino     = require('pino');
@@ -83,10 +88,11 @@ async function mulai() {
         // kayak bot.js: mode Android gak bisa ditautkan ke WhatsApp Business, dan
         // penjaga gak butuh view-once (alasan bot.js pakai mode Android).
         browser: Browsers.macOS('Chrome'),
-        // Pasif: jangan tandai online (biar notif di HP tetap bunyi) & jangan sinkron riwayat.
+        // Pasif: jangan tandai online (biar notif di HP tetap bunyi). Riwayat terbaru
+        // (bawaan Baileys: semua kecuali FULL) diterima buat di-scan pesan bug lama.
         markOnlineOnConnect: false,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
+        shouldSyncHistoryMessage: ({ syncType }) => syncType !== proto.HistorySync.HistorySyncType.FULL,
         shouldIgnoreJid: (jid) => isJidBroadcast(jid),
         getMessage: async () => undefined,
     });
@@ -136,10 +142,65 @@ async function mulai() {
         return !!p?.admin;
     };
 
-    const hapusUntukSaya = (msg) => sock.chatModify({
-        deleteForMe: { key: msg.key, timestamp: Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000), deleteMedia: true },
-    }, msg.key.remoteJid);
+    // "Hapus untuk saya" lewat app-state. Pas baru ditautkan, kunci app-state
+    // dari HP kadang belum nyampe ("App state key not present") → coba lagi.
+    const hapusUntukSaya = async (msg) => {
+        for (let i = 1; ; i++) {
+            try {
+                return await sock.chatModify({
+                    deleteForMe: { key: msg.key, timestamp: Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000), deleteMedia: true },
+                }, msg.key.remoteJid);
+            } catch (e) {
+                const kunciBelumAda = /App state key not present|myAppStateKey/i.test(e?.message || '');
+                if (!kunciBelumAda || i >= 4) throw e;
+                await new Promise(r => setTimeout(r, 15000));
+            }
+        }
+    };
 
+    const kirimLaporan = (baris) => sock.user?.id
+        ? sock.sendMessage(jidNormalizedUser(sock.user.id), { text: baris.join('\n') }).catch(e => log('gagal kirim laporan:', e?.message))
+        : Promise.resolve();
+
+    /** Tindak satu pesan bug. @returns {{chat,isGroup,pengirim,tindakan}} */
+    const tanganiBug = async (msg, alasan) => {
+        const chat    = msg.key.remoteJid;
+        const isGroup = chat?.endsWith('@g.us');
+        const pengirim = isGroup ? (msg.key.participant || '') : chat;
+        const tindakan = [];
+        log(`⚠️ Pesan bug dari +${nomorDari(pengirim)} di ${chat}: ${alasan}`);
+
+        if (isGroup) {
+            let meta = null;
+            try { meta = await metaGrup(chat); } catch (e) { log('gagal ambil data grup:', e?.message); }
+            const sayaAdmin = meta && adminDi(meta, [sock.user?.id, sock.user?.lid]);
+            if (sayaAdmin) {
+                await sock.sendMessage(chat, { delete: msg.key })
+                    .then(() => tindakan.push('pesan dihapus buat semua'))
+                    .catch(e => log('gagal hapus:', e?.message));
+                if (!adminDi(meta, [pengirim, msg.key.participantAlt])) {
+                    await sock.groupParticipantsUpdate(chat, [pengirim], 'remove')
+                        .then(r => { if (String(r?.[0]?.status) === '200') tindakan.push('pengirim dikeluarin'); else log('kick ditolak WA, kode', r?.[0]?.status); })
+                        .catch(e => log('gagal kick:', e?.message));
+                }
+            } else {
+                await hapusUntukSaya(msg)
+                    .then(() => tindakan.push('pesan dihapus untuk kamu (kamu bukan admin grup)'))
+                    .catch(e => log('gagal hapus untuk saya:', e?.message));
+            }
+        } else {
+            await sock.updateBlockStatus(pengirim, 'block')
+                .then(() => tindakan.push('pengirim diblokir'))
+                .catch(e => log('gagal blokir:', e?.message));
+            await hapusUntukSaya(msg)
+                .then(() => tindakan.push('pesan dihapus untuk kamu'))
+                .catch(e => log('gagal hapus untuk saya:', e?.message));
+        }
+        log(`✅ Tindakan: ${tindakan.join(', ') || '-'}`);
+        return { chat, isGroup, pengirim, tindakan };
+    };
+
+    // Pesan baru masuk.
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
         for (const msg of messages) {
@@ -147,55 +208,47 @@ async function mulai() {
                 if (!msg?.message || msg.key?.fromMe) continue;
                 const alasan = deteksiBug(msg.message);
                 if (!alasan) continue;
-
-                const chat    = msg.key.remoteJid;
-                const isGroup = chat?.endsWith('@g.us');
-                const pengirim = isGroup ? (msg.key.participant || '') : chat;
-                const tindakan = [];
-                log(`⚠️ Pesan bug dari +${nomorDari(pengirim)} di ${chat}: ${alasan}`);
-
-                if (isGroup) {
-                    let meta = null;
-                    try { meta = await metaGrup(chat); } catch (e) { log('gagal ambil data grup:', e?.message); }
-                    const sayaAdmin = meta && adminDi(meta, [sock.user?.id, sock.user?.lid]);
-                    if (sayaAdmin) {
-                        await sock.sendMessage(chat, { delete: msg.key })
-                            .then(() => tindakan.push('pesan dihapus buat semua'))
-                            .catch(e => log('gagal hapus:', e?.message));
-                        if (!adminDi(meta, [pengirim, msg.key.participantAlt])) {
-                            await sock.groupParticipantsUpdate(chat, [pengirim], 'remove')
-                                .then(r => { if (String(r?.[0]?.status) === '200') tindakan.push('pengirim dikeluarin'); else log('kick ditolak WA, kode', r?.[0]?.status); })
-                                .catch(e => log('gagal kick:', e?.message));
-                        }
-                    } else {
-                        await hapusUntukSaya(msg)
-                            .then(() => tindakan.push('pesan dihapus untuk kamu (kamu bukan admin grup)'))
-                            .catch(e => log('gagal hapus untuk saya:', e?.message));
-                    }
-                } else {
-                    await sock.updateBlockStatus(pengirim, 'block')
-                        .then(() => tindakan.push('pengirim diblokir'))
-                        .catch(e => log('gagal blokir:', e?.message));
-                    await hapusUntukSaya(msg)
-                        .then(() => tindakan.push('pesan dihapus untuk kamu'))
-                        .catch(e => log('gagal hapus untuk saya:', e?.message));
-                }
-                log(`✅ Tindakan: ${tindakan.join(', ') || '-'}`);
+                const { chat, isGroup, pengirim, tindakan } = await tanganiBug(msg, alasan);
 
                 // Laporan ke chat "pesan ke diri sendiri".
                 const kunci = `${chat}|${nomorDari(pengirim)}`;
-                if (Date.now() - (laporTerakhir.get(kunci) || 0) > LAPOR_JEDA_MS && sock.user?.id) {
+                if (Date.now() - (laporTerakhir.get(kunci) || 0) > LAPOR_JEDA_MS) {
                     laporTerakhir.set(kunci, Date.now());
                     if (laporTerakhir.size > 500) laporTerakhir.delete(laporTerakhir.keys().next().value);
-                    await sock.sendMessage(jidNormalizedUser(sock.user.id), { text: [
+                    await kirimLaporan([
                         '🛡 *PENJAGA ANTI-BUG*',
                         `👤 Pengirim  +${nomorDari(pengirim)}`,
                         `💬 Di  ${isGroup ? (metaCache.get(chat)?.meta?.subject || chat) : 'chat pribadi'}`,
                         `⚠️ Ciri  ${alasan}`,
                         `✅ Tindakan  ${tindakan.join(', ') || '-'}`,
-                    ].join('\n') }).catch(e => log('gagal kirim laporan:', e?.message));
+                    ]);
                 }
             } catch (e) { log('error:', e?.message); }
+        }
+    });
+
+    // Riwayat chat dari HP (dikirim WA pas baru ditautkan) → bersihin bug lama.
+    const sudahDiscan = new Set();
+    sock.ev.on('messaging-history.set', async ({ messages }) => {
+        const temuan = [];
+        for (const msg of messages || []) {
+            try {
+                if (!msg?.message || msg.key?.fromMe || !msg.key?.id || sudahDiscan.has(msg.key.id)) continue;
+                sudahDiscan.add(msg.key.id);
+                const alasan = deteksiBug(msg.message);
+                if (!alasan) continue;
+                const h = await tanganiBug(msg, alasan);
+                temuan.push(`• +${nomorDari(h.pengirim)} di ${h.isGroup ? (metaCache.get(h.chat)?.meta?.subject || 'grup') : 'chat pribadi'}: ${h.tindakan.join(', ') || 'gagal ditindak'}`);
+            } catch (e) { log('error scan riwayat:', e?.message); }
+        }
+        log(`🔎 Scan riwayat: ${messages?.length || 0} pesan dicek, ${temuan.length} pesan bug`);
+        if (temuan.length) {
+            await kirimLaporan([
+                '🧹 *PENJAGA: BERSIHIN BUG LAMA*',
+                `${temuan.length} pesan bug ketemu di riwayat chat:`,
+                ...temuan.slice(0, 30),
+                temuan.length > 30 ? `…dan ${temuan.length - 30} lagi (lihat pm2 logs wajaga)` : null,
+            ].filter(Boolean));
         }
     });
 }
