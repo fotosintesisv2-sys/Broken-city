@@ -79,7 +79,10 @@ async function mulai() {
         logger,
         version,
         printQRInTerminal: false,
-        browser: Browsers.android('13'),
+        // Bawaan Baileys (perangkat tertaut tipe Chrome). Sengaja BUKAN Browsers.android
+        // kayak bot.js: mode Android gak bisa ditautkan ke WhatsApp Business, dan
+        // penjaga gak butuh view-once (alasan bot.js pakai mode Android).
+        browser: Browsers.macOS('Chrome'),
         // Pasif: jangan tandai online (biar notif di HP tetap bunyi) & jangan sinkron riwayat.
         markOnlineOnConnect: false,
         syncFullHistory: false,
