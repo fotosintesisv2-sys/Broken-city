@@ -101,6 +101,14 @@ async function mulai() {
         if (connection === 'close') {
             const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
             if (code === DisconnectReason.loggedOut) {
+                // Belum pernah berhasil ditautkan (mis. Ctrl+C sebelum kodenya dimasukin):
+                // data login setengah jadi ditolak WA → buang & minta pairing code baru.
+                if (!sock.authState.creds.registered) {
+                    log('♻️ Penautan sebelumnya belum selesai, mulai ulang & minta pairing code baru...');
+                    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                    setTimeout(() => mulai().catch(e => console.error('Gagal mulai ulang:', e)), 2000);
+                    return;
+                }
                 console.log('❌ Penjaga di-logout dari HP. Hapus folder auth-penjaga lalu tautkan ulang.');
                 process.exit(1);
             }
