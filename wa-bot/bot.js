@@ -291,6 +291,10 @@ async function dtYAlign() {
  * Ukur kotak tinta beberapa teks sekaligus (1 proses ffmpeg). Tiap teks
  * digambar putih di atas hitam, lalu dibaca filter cropdetect. Hasilnya
  * beneran diukur dari font-nya, bukan ditebak dari jumlah huruf.
+ * limit cropdetect = 17, cuma 1 di atas hitam latarnya (color=black = luma 16):
+ * baris yang isinya cuma batang tipis (bagian atas "h"/"k", titik "j") tetap
+ * kehitung. Dulu 0.1 (≈25) → bagian itu kebuang, tinggi huruf keukur
+ * kependekan & teks brat kepotong di atas.
  * @returns {Array<{w:number,h:number,x:number,y:number}|null>} x/y relatif ke
  *          titik gambar drawtext (bisa negatif karena outline).
  */
@@ -307,7 +311,7 @@ async function ukurTeks(list, font, size, border = 0) {
             return `color=c=black:s=${W}x${H}:d=0.2,` +
                 `drawtext=${dtFont(font)}${dtText(f)}:fontsize=${size}:fontcolor=white:x=${PAD}:y=${PAD}${yAlign}` +
                 (border ? `:borderw=${border}:bordercolor=white` : '') +
-                `,cropdetect=limit=0.1:round=2:reset=0[o${i}]`;
+                `,cropdetect=limit=17:round=2:reset=0[o${i}]`;
         });
         const out = await cmd(`ffmpeg -hide_banner -filter_complex "${chains.join(';')}" ` +
             list.map((_, i) => `-map "[o${i}]"`).join(' ') + ' -f null - 2>&1');
@@ -390,12 +394,14 @@ function opsBaris(ops, M, words, k, x, sela, yTop, gaya) {
 /**
  * Gambar semua op ke kanvas 512x512 lalu simpan jadi sticker webp.
  * base: { image: path } (di-crop kotak, nutup penuh) atau { color: 'white' }.
+ * Opsional (warna polos): base.w/base.h = ukuran kanvas gambar, base.post =
+ * filter ffmpeg di akhir (mis. dipepetin balik ke 512x512 + blur).
  */
 async function renderSticker(base, ops, out) {
     const yAlign = await dtYAlign();
     const files = [], emojiFiles = [];
     try {
-        const inputs = [base.image ? `-i "${base.image}"` : `-f lavfi -i color=c=${base.color || 'white'}:s=512x512:d=1`];
+        const inputs = [base.image ? `-i "${base.image}"` : `-f lavfi -i color=c=${base.color || 'white'}:s=${base.w || 512}x${base.h || 512}:d=1`];
         const draw = ops.filter(o => o.text).map(o => {
             const f = drawTextFile(o.text); files.push(f);
             return `drawtext=${dtFont(o.font)}${dtText(f)}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}` +
@@ -410,9 +416,10 @@ async function renderSticker(base, ops, out) {
             emojiFiles.push(p);
             n++;
             inputs.push(`-i "${p}"`);
-            graph += `;[${n}:v]scale=${o.size}:${o.size}[e${n}];[${lastLbl}][e${n}]overlay=${o.x}:${o.y}[t${n}]`;
+            graph += `;[${n}:v]scale=${o.w || o.size}:${o.size}[e${n}];[${lastLbl}][e${n}]overlay=${o.x}:${o.y}[t${n}]`;
             lastLbl = `t${n}`;
         }
+        if (base.post) { graph += `;[${lastLbl}]${base.post}[akhir]`; lastLbl = 'akhir'; }
         // Sticker statis WA maks ~100 KB: turunin kualitas kalau kegedean.
         for (const q of [82, 65, 50, 35]) {
             await cmd(`ffmpeg -y ${inputs.join(' ')} -filter_complex "${graph}" -map "[${lastLbl}]" -frames:v 1 ` +
@@ -490,17 +497,29 @@ async function bikinStickerMeme(imgPath, atas, bawah, out) {
     return renderSticker({ image: imgPath }, ops, out);
 }
 
-const BRAT = { C: 512, MARGIN: 20, REF: 100, MAX: 150, MIN: 16, STEP: 1.06 };
+// SQUEEZE: teks digambar di kanvas yang lebih lebar lalu dipepetin ke 512,
+// jadi hurufnya ramping & tinggi (kayak Arial Narrow di cover aslinya).
+// LEBIH_SEDIKIT: pilih jumlah baris paling sedikit yang hurufnya masih ≥ 60%
+// dari ukuran paling gede (biar "kampang ko" tetap 1 baris, bukan 2).
+const BRAT = { C: 512, MARGIN: 18, REF: 100, MAX: 300, MIN: 16, STEP: 1.0, SQUEEZE: 0.55, BLUR: 1.1, LEBIH_SEDIKIT: 0.6 };
 
 /**
- * Sticker brat: putih, teks hitam huruf kecil, rata kiri-kanan, mulai dari
- * pojok kiri atas, font sebesar mungkin yang masih muat.
+ * Sticker brat: putih, teks hitam huruf kecil, huruf ramping, tiap baris yang
+ * isinya 2+ kata ditarik rata kiri-kanan sampai ujung, mulai dari kiri atas,
+ * font sebesar mungkin yang masih muat, terus agak diburamin.
  */
 async function bikinStickerBrat(teks, out) {
     const words = teks.toLowerCase().split(/\s+/).filter(Boolean);
-    const { REF, C, MARGIN } = BRAT;
+    const { REF, C, SQUEEZE } = BRAT;
     const M = await ukurKata(words, FONT_BRAT, REF, 0, 'h');
-    const TW = C - MARGIN * 2, TH = C - MARGIN * 2;
+    // Emoji di kanvas dilebarin 1/SQUEEZE biar setelah dipepetin tetap kotak.
+    for (const w of M.words) {
+        for (const sg of w.segs) if (sg.type === 'emoji') sg.w = M.emojiW / SQUEEZE;
+        w.w = w.segs.reduce((a, sg) => a + sg.w, 0) + M.gap * Math.max(0, w.segs.length - 1);
+    }
+    const CW = Math.round(C / SQUEEZE);              // lebar kanvas sebelum dipepetin
+    const MX = BRAT.MARGIN / SQUEEZE, MY = BRAT.MARGIN;
+    const TW = CW - MX * 2, TH = C - MY * 2;
     // Tinggi kotak satu baris (dari atas huruf tinggi sampai bawah huruf "g").
     const lineBox = M.refH * 1.3;
     const wrap = (k) => {
@@ -514,26 +533,31 @@ async function bikinStickerBrat(teks, out) {
         });
         return lines;
     };
-    let size = BRAT.MIN, lines = wrap(BRAT.MIN / REF);
+    // Ukuran terbesar yang muat buat tiap jumlah baris.
+    const terbaik = new Map();   // jumlah baris → { size, lines }
     for (let s = BRAT.MAX; s >= BRAT.MIN; s -= 2) {
         const k = s / REF;
         if (Math.max(...M.words.map(w => w.w * k)) > TW) continue;
         const l = wrap(k);
         const tinggi = (l.length - 1) * s * BRAT.STEP + lineBox * k;
-        if (tinggi <= TH) { size = s; lines = l; break; }
+        if (tinggi <= TH && !terbaik.has(l.length)) terbaik.set(l.length, { size: s, lines: l });
     }
+    const maxSize = Math.max(0, ...[...terbaik.values()].map(v => v.size));
+    const pilih = [...terbaik.entries()].sort((a, b) => a[0] - b[0])
+        .map(e => e[1]).find(v => v.size >= maxSize * BRAT.LEBIH_SEDIKIT);
+    const { size, lines } = pilih || { size: BRAT.MIN, lines: wrap(BRAT.MIN / REF) };
     const k = size / REF;
     const ops = [];
     const gaya = { font: FONT_BRAT, size, color: 'black' };
     lines.forEach((idx, i) => {
         const ws = idx.map(j => M.words[j]);
         const sum = ws.reduce((a, w) => a + w.w * k, 0);
-        // Rata kiri-kanan, kecuali baris terakhir & baris satu kata (rata kiri).
-        const justify = i < lines.length - 1 && ws.length > 1;
-        const sela = justify ? (TW - sum) / (ws.length - 1) : M.space * k;
-        opsBaris(ops, M, ws, k, MARGIN, sela, MARGIN + i * size * BRAT.STEP, gaya);
+        // Semua baris 2+ kata ditarik rata kiri-kanan; baris 1 kata rata kiri.
+        const sela = ws.length > 1 ? (TW - sum) / (ws.length - 1) : M.space * k;
+        opsBaris(ops, M, ws, k, MX, sela, MY + i * size * BRAT.STEP, gaya);
     });
-    return renderSticker({ color: 'white' }, ops, out);
+    for (const o of ops) if (o.emoji) o.w = Math.round(o.size / SQUEEZE);
+    return renderSticker({ color: 'white', w: CW, h: C, post: `scale=${C}:${C},setsar=1,gblur=sigma=${BRAT.BLUR}` }, ops, out);
 }
 
 // ── Gaya AkaneBot ────────────────────────────────────────────────────────────
@@ -7282,8 +7306,8 @@ async function startBot() {
             }
 
             // .brat <teks> — sticker ala cover album "Brat": background putih, teks hitam
-            // huruf kecil (font Arimo), rata kiri-kanan mulai pojok kiri atas, ukuran font
-            // dicari yang paling gede tapi masih muat (lebar teks diukur beneran via ffmpeg).
+            // huruf kecil ramping (Arimo dipepetin), rata kiri-kanan mulai pojok kiri atas,
+            // ukuran font dicari yang paling gede tapi masih muat, sedikit buram.
             if (/^\.brat(\s|$)/.test(lower)) {
                 const full = text.slice(5).replace(/\s+/g, ' ').trim();
                 if (!full) { await balas(caraPakai('.brat <teks>', 'Contoh: .brat lagi males ngoding')); return; }
