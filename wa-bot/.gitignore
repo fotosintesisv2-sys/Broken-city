@@ -1,5 +1,6 @@
 .env
 auth/
+auth-penjaga/
 node_modules/
 bot-media/
 yt_cookies.txt
