@@ -604,6 +604,7 @@ async function kirimGameHtml(sock, jid, html, judul) {
         } } },
     }, { userJid: sock.user.id });
     await sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
+    console.log(`🎮 [game] kartu terkirim ke ${jid} · id ${msg.key.id} · html ${(html.length / 1024).toFixed(1)} KB · botJid ${RICH_BOT_JID}`);
     return msg;
 }
 
@@ -7450,7 +7451,7 @@ async function startBot() {
                 catch { await balas('❌ File game-nya gak ada (assets/games/akane-run.html). Download ulang file-nya dulu.'); return; }
                 try {
                     await kirimGameHtml(sock, jidChat, html, '🎮 Akane Run · buka di WhatsApp Android buat main');
-                } catch (e) { await balas(gagal(e, 'kirim game')); }
+                } catch (e) { console.warn('🎮 [game] gagal kirim:', e?.stack || e); await balas(gagal(e, 'kirim game')); }
                 return;
             }
 
