@@ -1222,9 +1222,11 @@ async function dlYT(url, quality = 'high', opts = {}) {
                 { f: 'bestvideo[ext=mp4]+bestaudio[ext=m4a]', mp4: true },
                 { f: 'best',                                  mp4: true  },
             ],
+        // avc1 (H.264) duluan: [ext=mp4] di YouTube juga bisa AV1, yang gak bisa
+        // dibuka CapCut & banyak editor/HP. H.264 tersedia sampai 1080p.
         high: [
-            { f: 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]',            mp4: true },
             { f: 'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]',  mp4: true },
+            { f: 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]',            mp4: true },
             { f: 'best[height<=1080][ext=mp4]',                                    mp4: true },
             { f: 'best[ext=mp4]',                                                  mp4: true },
             { f: 'best',                                                           mp4: true },
@@ -1318,6 +1320,34 @@ async function dlYT(url, quality = 'high', opts = {}) {
     }
     }
     throw lastErr || new Error('Gagal download YouTube. Coba beberapa saat lagi.');
+}
+
+/**
+ * Pastiin video H.264 + AAC di .mp4 — format yang bisa dibuka CapCut & editor HP
+ * pada umumnya (VP9/AV1/Opus/.mkv sering ditolak). Kalau udah cocok, file
+ * dibalikin apa adanya. Kalau belum, cuma bagian yang beda yang di-encode ulang
+ * (yang udah cocok di-copy). onEncodeVideo dipanggil sebelum encode video (lama).
+ * @returns {Promise<string>} path file hasil (file lama dihapus kalau diganti)
+ */
+async function pastiinH264(file, onEncodeVideo) {
+    const probe = await cmd(`ffprobe -v error -show_entries stream=codec_name,codec_type -of csv=p=0 "${file}" 2>&1`);
+    let v = null, a = null;
+    for (const line of probe.split('\n')) {
+        const [codec, type] = line.split(',').map(x => (x || '').trim().toLowerCase());
+        if (type === 'video' && !v) v = codec;
+        if (type === 'audio' && !a) a = codec;
+    }
+    if (!v) throw new Error('file hasil download gak punya video');
+    if (v === 'h264' && (!a || a === 'aac') && path.extname(file).toLowerCase() === '.mp4') return file;
+    if (v !== 'h264' && onEncodeVideo) await onEncodeVideo(v);
+    const out = tmp('mp4');
+    const vArgs = v === 'h264' ? '-c:v copy' : '-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p';
+    const aArgs = !a ? '' : a === 'aac' ? '-map 0:a:0 -c:a copy' : '-map 0:a:0 -c:a aac -b:a 192k';
+    try {
+        await cmd(`ffmpeg -y -i "${file}" -map 0:v:0 ${vArgs} ${aArgs} -movflags +faststart "${out}"`);
+    } catch (e) { clean(out); throw new Error(`gagal ubah ke H.264: ${ffErr(e)}`); }
+    clean(file);
+    return out;
 }
 
 async function dlYTAudio(url) {
@@ -3012,7 +3042,7 @@ const botMsgLog   = {};
 const _cdMap = new Map();
 
 // ============================================================
-//  PENDING BUTTON MENU (.yt / .tt) — token sekali-pakai
+//  PENDING BUTTON MENU (.yt) — token sekali-pakai
 // ============================================================
 // Nyimpen {type, url, senderNum, jidChat, ts} per token singkat.
 // Token dibuat pas kirim menu tombol, dikonsumsi (delete) pas tombol ditekan.
@@ -4748,8 +4778,9 @@ const CD = {
 // lebar, biar rapi di layar HP sempit.
 const MENU_SECTIONS = [
     { key: 'dl', alias: ['download'], icon: '🎬', title: 'Download', blurb: 'lempar link YT/TT/IG/FB/Spotify', items: [
-        ['.yt <link>',       'YouTube, pilih 1080p, 2K/4K, atau MP3'],
-        ['.tt <link>',       'TikTok, video/audio/slide foto'],
+        ['.yt <link>',       'YouTube, pilih 1080p, 2K/4K, atau MP3 (video bisa dibuka CapCut)'],
+        ['.tt <link>',       'TikTok, langsung video (atau slide foto)'],
+        ['.tta <link>',      'TikTok, audionya aja (MP3)'],
         ['.ig <link>',       'Instagram, foto & reels'],
         ['.fb <link>',       'Facebook, video & reels'],
         ['.spotify <link>',  'Spotify, lagu/album/playlist'],
@@ -5668,7 +5699,16 @@ async function startBot() {
                         // waCompat:false — file ini gak lewat WhatsApp, jadi gak perlu
                         // dipaksa H.264/AAC. Efeknya tombol 2K/4K beneran dapet
                         // 1440p/2160p (VP9/AV1), bukan diam-diam turun ke 1080p AVC.
-                        const { path: p, title, height } = await dlYT(url, is4K ? 'best' : 'high', { waCompat: false });
+                        const { path: mentah, title, height } = await dlYT(url, is4K ? 'best' : 'high', { waCompat: false });
+                        // Hasil akhir selalu H.264 + AAC .mp4 biar bisa di-import ke CapCut.
+                        // 1080p biasanya udah H.264 (gak di-encode); 2K/4K dari YouTube cuma
+                        // ada VP9/AV1, jadi di-encode ulang di HP — ini yang lama.
+                        let p = mentah;
+                        try {
+                            p = await pastiinH264(mentah, (codec) => balas(
+                                `⏳ Videonya ${codec.toUpperCase()}, lagi diubah ke H.264 biar bisa dibuka CapCut...\n` +
+                                '> resolusi tinggi bisa makan beberapa menit, gak usah kirim ulang ya'));
+                        } catch (e) { clean(mentah); throw e; }
                         // Tampilkan resolusi ASLI hasil download, bukan cuma label tombol.
                         await kirimVideoCloud(p, { title, quality: height ? `${qualLabel} (hasil asli: ${height}p)` : qualLabel });
                     }
@@ -6273,14 +6313,13 @@ async function startBot() {
             // ── Handler tombol .yt / .tt (id dari malvin-btns balik sebagai teks biasa) ──
             {
                 const mYt = lower.match(/^ytdl_([a-z0-9]+)_(full|4k|audio)$/);
-                const mTt = lower.match(/^ttdl_([a-z0-9]+)_(video|audio)$/);
-                if (mYt || mTt) {
-                    const [, token, choice] = mYt || mTt;
+                if (mYt) {
+                    const [, token, choice] = mYt;
                     const pending = pendingDownloads.get(token);
                     pendingDownloads.delete(token); // sekali pakai
 
                     if (!pending || (Date.now() - pending.ts) > PENDING_TTL_MS) {
-                        await balas('⌛ Tombolnya udah kedaluwarsa (lewat 5 menit). Kirim ulang .yt atau .tt pakai link-nya.');
+                        await balas('⌛ Tombolnya udah kedaluwarsa (lewat 5 menit). Kirim ulang .yt pakai link-nya.');
                         return;
                     }
                     if (pending.senderNum !== senderNum) {
@@ -6288,18 +6327,11 @@ async function startBot() {
                         return;
                     }
 
-                    if (mYt) {
-                        const isAud = choice === 'audio', is4K = choice === '4k';
-                        const cdKey = isAud ? 'yta' : is4K ? 'yt4k' : 'yt';
-                        const cd = cooldown(senderNum, cdKey, CD[cdKey]);
-                        if (cd) { await balas(tunggu(cd)); return; }
-                        await doYtDownload(choice, pending.url);
-                    } else {
-                        const cdKey = choice === 'audio' ? 'tta' : 'tt';
-                        const cd = cooldown(senderNum, cdKey, CD[cdKey] || 10);
-                        if (cd) { await balas(tunggu(cd)); return; }
-                        await doTtDownload(choice, pending.url);
-                    }
+                    const isAud = choice === 'audio', is4K = choice === '4k';
+                    const cdKey = isAud ? 'yta' : is4K ? 'yt4k' : 'yt';
+                    const cd = cooldown(senderNum, cdKey, CD[cdKey]);
+                    if (cd) { await balas(tunggu(cd)); return; }
+                    await doYtDownload(choice, pending.url);
                     return;
                 }
             }
@@ -6337,21 +6369,17 @@ async function startBot() {
                 return;
             }
 
-            if (lower.startsWith('.tt ')) {
-                const url = text.split(' ').slice(1).join(' ').trim();
-                if (!url) { await balas('💡 *Cara pakai:* `.tt <link>`'); return; }
+            // .tt <link> = langsung video (atau slide foto), .tta <link> = audionya aja.
+            if (/^\.tta?(\s|$)/.test(lower)) {
+                const isAud = lower.startsWith('.tta');
+                const url = text.split(/\s+/).slice(1).join(' ').trim();
+                const nama = isAud ? '.tta' : '.tt';
+                if (!url) { await balas(`💡 *Cara pakai:* \`${nama} <link>\``); return; }
                 if (!isValidUrl(url)) { await balas('❌ Itu bukan link. Link harus diawali http:// atau https://'); return; }
-
-                const token = genToken();
-                pendingDownloads.set(token, { type: 'tt', url, senderNum, jidChat, ts: Date.now() });
-                await sendMenu(sock, jidChat, {
-                    title: '🎵 TIKTOK DOWNLOADER',
-                    text: `🔗 ${url}\n\nMau videonya, atau suaranya doang?`,
-                    buttons: [
-                        { id: `ttdl_${token}_video`, text: '🎬 Video' },
-                        { id: `ttdl_${token}_audio`, text: '🎵 Audio' },
-                    ]
-                }, { quoted: msg });
+                const cdKey = isAud ? 'tta' : 'tt';
+                const cd = cooldown(senderNum, cdKey, CD[cdKey]);
+                if (cd) { await balas(tunggu(cd)); return; }
+                await doTtDownload(isAud ? 'audio' : 'video', url);
                 return;
             }
 
