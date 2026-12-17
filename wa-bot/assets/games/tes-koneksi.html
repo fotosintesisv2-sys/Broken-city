@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tes koneksi kartu</title>
+<style>
+body{margin:0;background:#14121c;color:#f2eefa;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#app{max-width:460px;margin:0 auto;padding:14px}
+h1{font-size:18px;margin:0 0 4px;color:#ffd36e}
+p{font-size:12px;color:#9d93b8;margin:0 0 12px}
+.r{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;margin-bottom:6px;background:#1d1a29;border-radius:10px;font-size:13px}
+.r b{min-width:22px}
+.r small{display:block;color:#9d93b8;font-size:11px;word-break:break-all}
+#hasil{margin-top:12px;padding:12px;border-radius:12px;background:#241f33;font-size:14px;font-weight:700;text-align:center}
+button{width:100%;margin-top:10px;border:0;border-radius:12px;padding:11px 0;font-size:14px;font-weight:800;color:#fff;background:#3a3352}
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Tes koneksi kartu game</h1>
+  <p>Ngecek kartu game di WA bisa nyambung ke internet atau gak. Screenshot hasilnya, kirim ke yang bikin bot.</p>
+  <div id="list"></div>
+  <div id="hasil">⏳ Lagi ngetes...</div>
+  <button id="ulang">Tes ulang</button>
+</div>
+<script>
+(function(){
+'use strict';
+var RELAY='https://ntfy.sh/';
+var list=document.getElementById('list'),hasil=document.getElementById('hasil');
+var csp=[];
+document.addEventListener('securitypolicyviolation',function(e){csp.push(e.violatedDirective+' → '+e.blockedURI)});
+function row(nama){var d=document.createElement('div');d.className='r';d.innerHTML='<b>⏳</b><div><span></span><small></small></div>';d.querySelector('span').textContent=nama;list.appendChild(d);
+  return function(ok,ket){d.querySelector('b').textContent=ok?'✅':'❌';d.querySelector('small').textContent=ket||''}}
+function batas(ms,p){return Promise.race([p,new Promise(function(_,rej){setTimeout(function(){rej(new Error('kelamaan ('+ms/1000+' dtk)'))},ms)})])}
+function pesanErr(e){return String(e&&e.message||e)}
+
+function jalan(){
+  list.innerHTML='';csp=[];hasil.textContent='⏳ Lagi ngetes...';
+  var topik='akanebot-tes-'+Math.random().toString(36).slice(2,12);
+  var info=row('Info kartu');
+  info(true,'origin: '+location.origin+' · online: '+navigator.onLine+' · '+navigator.userAgent.slice(0,80));
+  var skor={};
+
+  var rImg=row('Muat gambar dari internet');
+  var t1=batas(8000,new Promise(function(res,rej){var im=new Image();im.onload=function(){res()};im.onerror=function(){rej(new Error('gagal dimuat'))};im.src='https://www.google.com/favicon.ico?'+Date.now()}))
+    .then(function(){rImg(true);skor.img=1},function(e){rImg(false,pesanErr(e))});
+
+  var rGet=row('fetch GET ke relay');
+  var t2=batas(8000,fetch(RELAY+topik+'/json?poll=1')).then(function(r){rGet(r.ok,'HTTP '+r.status);skor.get=r.ok},function(e){rGet(false,pesanErr(e))});
+
+  var rWs=row('WebSocket ke relay');
+  var t3=batas(8000,new Promise(function(res,rej){try{var ws=new WebSocket(RELAY.replace('https','wss')+topik+'/ws');ws.onopen=function(){ws.close();res()};ws.onerror=function(){rej(new Error('error'))}}catch(e){rej(e)}}))
+    .then(function(){rWs(true);skor.ws=1},function(e){rWs(false,pesanErr(e))});
+
+  // Bolak-balik: dengerin lewat SSE, kirim lewat POST, tunggu pesannya nyampe.
+  var rSse=row('Dengerin relay (SSE)'),rPost=row('Kirim ke relay (POST)'),rRt=row('Bolak-balik kirim → terima');
+  var t4=new Promise(function(done){
+    var es,kode='halo-'+Date.now(),selesai=false;
+    function akhir(){if(!selesai){selesai=true;try{es&&es.close()}catch(_){}done()}}
+    setTimeout(function(){if(!selesai){rRt(false,'pesan gak nyampe dalam 12 dtk');akhir()}},12000);
+    try{es=new EventSource(RELAY+topik+'/sse')}catch(e){rSse(false,pesanErr(e));rPost(false,'dilewati');rRt(false,'dilewati');return akhir()}
+    es.onerror=function(){if(!skor.sse){rSse(false,'gak bisa nyambung');rPost(false,'dilewati');rRt(false,'dilewati');akhir()}};
+    es.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.message===kode){rRt(true,'nyampe');skor.rt=1;akhir()}}catch(_){}};
+    es.onopen=function(){skor.sse=1;rSse(true);
+      fetch(RELAY+topik,{method:'POST',body:kode}).then(function(r){rPost(r.ok,'HTTP '+r.status);skor.post=r.ok},function(e){rPost(false,pesanErr(e))});
+    };
+  });
+
+  Promise.all([t1,t2,t3,t4]).then(function(){
+    if(csp.length){var c=row('Diblokir aturan keamanan (CSP)');c(false,csp.slice(0,4).join(' | '))}
+    hasil.textContent=skor.rt?'✅ BISA nyambung. Catur bisa dibikin langsung kehubung.'
+      :(skor.get||skor.img||skor.ws)?'⚠️ Internet sebagian bisa, tapi bolak-balik pesan gagal.'
+      :'❌ Kartu gak bisa ke internet sama sekali.';
+  });
+}
+document.getElementById('ulang').onclick=jalan;
+jalan();
+})();
+</script>
+</body>
+</html>

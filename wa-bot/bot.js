@@ -579,6 +579,9 @@ const GAME_STATIS  = {
                    judul: '🎮 Akane Run · buka di WhatsApp Android buat main' },
     '.zombie':   { file: 'zombie.html',    nama: 'Dead Floor', ket: 'kekunci di gedung gelap, bertahan dari wave zombie',
                    judul: '🧟 Dead Floor · buka di WhatsApp Android buat main' },
+    // Kartu tes: ngecek kartu bisa nyambung ke internet (relay ntfy.sh) atau gak. Gak muncul di daftar .game.
+    '.tesgame':  { file: 'tes-koneksi.html', nama: 'Tes koneksi', sembunyi: true,
+                   judul: '🔌 Tes koneksi kartu game · buka di WhatsApp Android' },
 };
 const RICH_BOT_JID   = env('RICH_BOT_JID') || '867051314767696@bot';   // nilai bawaan dari GamesWhats (kosong di .env = pakai ini)
 
@@ -5606,7 +5609,11 @@ async function startBot() {
             // ── GROUP ONLY GUARD ──────────────────────────────────────────
             // Kalau CFG.GROUP_ONLY=true, bot hanya merespons di grup.
             // Owner tetap bisa pakai di DM.
-            if (CFG.GROUP_ONLY && !isGroup && !isOwner) {
+            // Pengecualian: pemain catur multiplayer — papannya dikirim ke chat pribadi,
+            // jadi .cm / .chess dari situ harus tetap jalan (perintah lain tetap ditolak).
+            const pemainCaturDiDM = !isGroup && /^\.(cm|chess|catur)(\s|$)/.test(lower) &&
+                !!caturDari(pemainDariJid([rawSenderJid, msg.key.fromMe ? null : msg.key.remoteJidAlt]).ids);
+            if (CFG.GROUP_ONLY && !isGroup && !isOwner && !pemainCaturDiDM) {
                 dbg('🐛 [DEBUG] STOP di GROUP_ONLY guard — bukan grup & bukan owner');
                 // Balas kalau ada teks command (awalan .) — pakai text atau capRaw
                 const rawText = (text || capRaw || '').trim();
@@ -7576,7 +7583,7 @@ async function startBot() {
             // .game = daftar game (pakai tombol). Tombolnya ngirim id = command game-nya.
             if (lower === '.game' || lower === '.games') {
                 const daftar = [
-                    ...Object.entries(GAME_STATIS).map(([cmd, g]) => `▸ *${g.nama}*  \`${cmd}\`\n   ${g.ket}`),
+                    ...Object.entries(GAME_STATIS).filter(([, g]) => !g.sembunyi).map(([cmd, g]) => `▸ *${g.nama}*  \`${cmd}\`\n   ${g.ket}`),
                     '▸ *Catur*  `.chess`\n   lawan bot di sini, atau ajak orang (papan dikirim ke chat pribadi)',
                 ].join('\n\n');
                 const teks = `🎮 *GAME AKANEBOT*\n\n${daftar}\n\n> game-nya cuma kebuka di WhatsApp Android`;
