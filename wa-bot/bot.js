@@ -585,13 +585,13 @@ const GAME_STATIS  = {
 };
 const RICH_BOT_JID   = env('RICH_BOT_JID') || '867051314767696@bot';   // nilai bawaan dari GamesWhats (kosong di .env = pakai ini)
 
-async function kirimGameHtml(sock, jid, html, judul) {
+async function kirimGameHtml(sock, jid, html, judul, trustedSources = []) {
     if (!sock.user?.id) throw new Error('bot belum login');
     const responseId = `game-${Date.now()}-${randomBytes(4).toString('hex')}`;
     const data = Buffer.from(JSON.stringify({
         response_id: responseId,
         sections: [{ view_model: {
-            primitive: { __typename: 'GenAIaeacdsnwHtmlPrimitive', payload: html, trusted_sources: [] },
+            primitive: { __typename: 'GenAIaeacdsnwHtmlPrimitive', payload: html, trusted_sources: trustedSources },
             __typename: 'GenAISingleLayoutViewModel',
         } }],
     }), 'utf8').toString('base64');
@@ -7592,6 +7592,22 @@ async function startBot() {
                         buttons: [{ id: '.akanerun', text: '🐱 Akane Run' }, { id: '.zombie', text: '🧟 Dead Floor' }, { id: '.chess', text: '♟ Catur' }],
                     }, { quoted: msg });
                 } catch (e) { console.warn('[game] tombol gagal, kirim teks:', e?.message); await balas(teks); }
+                return;
+            }
+            // .tesgame 1 / 2 — kartu tes yang sama, tapi kolom trusted_sources diisi alamat relay.
+            // Format kolom itu gak terdokumentasi; ini nyoba 2 tebakan (pakai skema / domain doang)
+            // buat liat apa WA ngebuka aturan keamanan kartu buat alamat itu.
+            const tesTrusted = /^\.tesgame\s+([12])$/.exec(lower);
+            if (tesTrusted) {
+                const cdG = cooldown(senderNum, 'game', CD.game);
+                if (cdG) { await balas(tunggu(cdG)); return; }
+                const sumber = tesTrusted[1] === '1'
+                    ? ['https://ntfy.sh', 'wss://ntfy.sh', 'https://www.google.com']
+                    : ['ntfy.sh', 'www.google.com'];
+                try {
+                    const html = fs.readFileSync(path.join(GAME_DIR, 'tes-koneksi.html'), 'utf8');
+                    await kirimGameHtml(sock, jidChat, html, `🔌 Tes koneksi #${tesTrusted[1]} · trusted_sources: ${sumber.join(', ')}`, sumber);
+                } catch (e) { console.warn('🎮 [game] gagal kirim tes:', e?.stack || e); await balas(gagal(e, 'kirim kartu tes')); }
                 return;
             }
             if (GAME_STATIS[lower]) {
