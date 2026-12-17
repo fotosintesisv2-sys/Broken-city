@@ -560,6 +560,53 @@ async function bikinStickerBrat(teks, out) {
     return renderSticker({ color: 'white', w: CW, h: C, post: `scale=${C}:${C},setsar=1,gblur=sigma=${BRAT.BLUR}` }, ops, out);
 }
 
+// ============================================================
+//  GAME HTML DI DALAM CHAT (.game)
+// ============================================================
+// Game HTML dikirim sebagai kartu "AI rich response" yang dirender WhatsApp
+// langsung di gelembung chat. Format ini TIDAK resmi/terdokumentasi: diambil dari
+// fork Baileys komunitas (GamesWhats & Yudzxml/Baileys) yang membongkar format WA:
+//   botForwardedMessage.message.richResponseMessage.unifiedResponse.data
+//   = JSON { response_id, sections:[{ view_model:{ primitive:{
+//       __typename:'GenAIaeacdsnwHtmlPrimitive', payload:<html>, trusted_sources:[] },
+//       __typename:'GenAISingleLayoutViewModel' } }] }  (dikirim base64)
+// Menurut fork-fork itu cuma dirender di WhatsApp Android versi baru; WA Web/Desktop
+// cuma nampilin teks judulnya. WA bisa ngubah/matiin format ini kapan aja.
+const GAME_HTML_FILE = path.join(__dirname, 'assets', 'games', 'akane-run.html');
+const RICH_BOT_JID   = env('RICH_BOT_JID') || '867051314767696@bot';   // nilai bawaan dari GamesWhats (kosong di .env = pakai ini)
+
+async function kirimGameHtml(sock, jid, html, judul) {
+    if (!sock.user?.id) throw new Error('bot belum login');
+    const responseId = `game-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    const data = Buffer.from(JSON.stringify({
+        response_id: responseId,
+        sections: [{ view_model: {
+            primitive: { __typename: 'GenAIaeacdsnwHtmlPrimitive', payload: html, trusted_sources: [] },
+            __typename: 'GenAISingleLayoutViewModel',
+        } }],
+    }), 'utf8').toString('base64');
+    const msg = generateWAMessageFromContent(jid, {
+        messageContextInfo: {
+            deviceListMetadata: {},
+            deviceListMetadataVersion: 2,
+            messageSecret: randomBytes(32),
+            botMetadata: { messageDisclaimerText: '', botResponseId: responseId },
+        },
+        botForwardedMessage: { message: { richResponseMessage: {
+            messageType: 1,
+            submessages: [{ messageType: 2, messageText: judul }],
+            unifiedResponse: { data },
+            contextInfo: {
+                forwardingScore: 1, isForwarded: true,
+                forwardedAiBotMessageInfo: { botJid: RICH_BOT_JID },
+                forwardOrigin: 4,
+            },
+        } } },
+    }, { userJid: sock.user.id });
+    await sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
+    return msg;
+}
+
 // ── Gaya AkaneBot ────────────────────────────────────────────────────────────
 // Satu tempat buat "suara" bot biar konsisten di semua command:
 //  - Ikon nandain JENIS pesan dan selalu sama (bukan emoji acak tiap baris,
@@ -4754,6 +4801,7 @@ const CD = {
     yta:         10,  // audio YouTube — terpisah dari cooldown video
     tt:          10,
     tta:         10,  // audio TikTok — terpisah dari cooldown video
+    game:        15,  // kirim kartu game HTML
     play:        10,  // preview 60 detik — lebih ringan
     playfull:    15,  // download full + render card video — lebih berat
     magi:        30,
@@ -4876,6 +4924,7 @@ const MENU_SECTIONS = [
         ['.ul',              'Upload file, dapet link download'],
         ['.tourl',           'Upload foto/video, dapet link'],
         ['.ping',            'Cek bot nyaut secepet apa'],
+        ['.game',            'Main game Akane Run langsung di chat (WA Android)'],
         ['.st',              'Status server (RAM, CPU, disk)'],
         ['.rt',              'Udah berapa lama bot nyala'],
         ['.del',             'Hapus pesan bot terakhir'],
@@ -7389,6 +7438,19 @@ async function startBot() {
                         send: (out) => kirimGambar(out, selesai('Memenya jadi 😂')),
                     });
                 } finally { clean(topFile, botFile); }
+                return;
+            }
+
+            // .game — game Akane Run yang bisa dimainin langsung di chat (WA Android).
+            if (lower === '.game') {
+                const cdG = cooldown(senderNum, 'game', CD.game);
+                if (cdG) { await balas(tunggu(cdG)); return; }
+                let html;
+                try { html = fs.readFileSync(GAME_HTML_FILE, 'utf8'); }
+                catch { await balas('❌ File game-nya gak ada (assets/games/akane-run.html). Download ulang file-nya dulu.'); return; }
+                try {
+                    await kirimGameHtml(sock, jidChat, html, '🎮 Akane Run · buka di WhatsApp Android buat main');
+                } catch (e) { await balas(gagal(e, 'kirim game')); }
                 return;
             }
 

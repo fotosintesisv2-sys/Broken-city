@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Akane Run</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+html,body{background:#12101c;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;touch-action:manipulation}
+#app{max-width:520px;margin:0 auto;padding:10px}
+.top{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.logo{flex:1;line-height:1}
+.logo b{display:block;font-size:20px;font-weight:900;letter-spacing:1px;background:linear-gradient(90deg,#ff6fa8,#ffb86b);-webkit-background-clip:text;background-clip:text;color:transparent}
+.logo small{font-size:9px;letter-spacing:3px;color:#a89cc8}
+.stat{background:#221d33;border:1px solid #352d4d;border-radius:10px;padding:4px 8px;text-align:center;min-width:52px}
+.stat i{display:block;font-style:normal;font-size:8px;letter-spacing:1px;color:#a89cc8}
+.stat span{font-size:15px;font-weight:800;color:#ffd36e}
+canvas{display:block;width:100%;border-radius:14px;background:#1b1530;touch-action:none}
+.btns{display:flex;gap:10px;margin-top:10px}
+.btn{flex:1;border:0;border-radius:14px;padding:14px 0;font-size:16px;font-weight:900;letter-spacing:1px;color:#fff;box-shadow:0 4px 0 rgba(0,0,0,.35)}
+.btn:active{transform:translateY(3px);box-shadow:0 1px 0 rgba(0,0,0,.35)}
+#bDash{background:linear-gradient(#ff8a5c,#e8542f)}
+#bJump{background:linear-gradient(#ff6fa8,#d9387a)}
+.hint{margin-top:8px;font-size:10px;color:#8d82ad;text-align:center;line-height:1.4}
+#snd{background:#221d33;border:1px solid #352d4d;border-radius:10px;color:#fff;font-size:14px;width:34px;height:34px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="top">
+    <div class="logo"><b>AKANE RUN</b><small>ROOFTOP NIGHT</small></div>
+    <div class="stat"><i>BINTANG</i><span id="sStar">0</span></div>
+    <div class="stat"><i>SKOR</i><span id="sScore">0</span></div>
+    <div class="stat"><i>REKOR</i><span id="sBest">0</span></div>
+    <button id="snd" aria-label="suara">🔇</button>
+  </div>
+  <canvas id="c" width="480" height="270"></canvas>
+  <div class="btns">
+    <button class="btn" id="bDash">⚡ DASH</button>
+    <button class="btn" id="bJump">⬆ LOMPAT</button>
+  </div>
+  <div class="hint">Lompat bisa 2x di udara · DASH = tembus rintangan sebentar (isi ulang tiap beberapa detik)<br>Kena rintangan = nyawa -1 · tiap 25 bintang nambah 1 nyawa</div>
+</div>
+<script>
+(function(){
+'use strict';
+var cv=document.getElementById('c'),cx=cv.getContext('2d');
+var W=480,H=270,GROUND=220;
+var $=function(id){return document.getElementById(id)};
+var sStar=$('sStar'),sScore=$('sScore'),sBest=$('sBest');
+
+// Rekor disimpan kalau browser-nya ngizinin (di WebView WA belum tentu).
+var best=0;
+try{best=parseInt(localStorage.getItem('akaneRunBest')||'0',10)||0}catch(e){}
+sBest.textContent=best;
+
+// Suara sederhana (WebAudio), default mati.
+var ac=null,soundOn=false;
+function beep(f,d,type,vol){
+  if(!soundOn)return;
+  try{
+    if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)();
+    var o=ac.createOscillator(),g=ac.createGain();
+    o.type=type||'square';o.frequency.value=f;g.gain.value=vol||0.05;
+    o.connect(g);g.connect(ac.destination);
+    var t=ac.currentTime;o.start(t);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+d);o.stop(t+d);
+  }catch(e){}
+}
+$('snd').onclick=function(){soundOn=!soundOn;this.textContent=soundOn?'🔊':'🔇';beep(660,0.08)};
+
+var state,p,obs,stars,parts,bgA,bgB,t;
+function reset(){
+  state='ready';t=0;
+  p={x:70,y:GROUND,vy:0,jumps:0,dash:0,dashCd:0,lives:3,inv:0,run:0};
+  obs=[];stars=[];parts=[];
+  window.game={score:0,stars:0,speed:4.2,next:60,nextStar:40};
+  bgA=mkCity(0.25,90,'#2a2145');bgB=mkCity(0.55,60,'#3a2d5c');
+  draw();
+}
+function mkCity(par,hmax,col){
+  var b=[],x=0;
+  while(x<W*2){var w=30+Math.random()*50;b.push({x:x,w:w,h:30+Math.random()*hmax,lit:Math.random()});x+=w+4}
+  return {b:b,par:par,col:col,off:0};
+}
+var G=window;
+
+function jump(){
+  if(state==='ready'){state='play';beep(520,0.1);return}
+  if(state==='over'){reset();state='play';return}
+  if(p.jumps<2){p.vy=p.jumps?-8.2:-9.2;p.jumps++;beep(p.jumps===1?600:780,0.08);puff(p.x,p.y,6,'#ffd6e8')}
+}
+function dash(){
+  if(state!=='play'){jump();return}
+  if(p.dashCd>0)return;
+  p.dash=36;p.dashCd=240;beep(300,0.2,'sawtooth',0.04);puff(p.x,p.y-14,12,'#ffb86b');
+}
+function puff(x,y,n,col){for(var i=0;i<n;i++)parts.push({x:x,y:y,vx:(Math.random()-0.5)*4,vy:-Math.random()*3,l:20+Math.random()*15,c:col})}
+
+$('bJump').addEventListener('pointerdown',function(e){e.preventDefault();jump()});
+$('bDash').addEventListener('pointerdown',function(e){e.preventDefault();dash()});
+cv.addEventListener('pointerdown',function(e){e.preventDefault();jump()});
+document.addEventListener('keydown',function(e){
+  if(e.code==='Space'||e.code==='ArrowUp'){e.preventDefault();jump()}
+  if(e.code==='ArrowRight'||e.code==='KeyD'){dash()}
+});
+
+function spawn(){
+  var g=G.game;
+  g.next-=1;
+  if(g.next<=0){
+    var r=Math.random();
+    if(r<0.55)obs.push({k:'box',x:W+20,y:GROUND,w:22+Math.random()*14,h:22+Math.random()*16});
+    else if(r<0.8)obs.push({k:'antena',x:W+20,y:GROUND,w:10,h:46});
+    else obs.push({k:'drone',x:W+20,y:GROUND-70-Math.random()*30,w:30,h:14,ph:Math.random()*6});
+    g.next=Math.max(38,90-g.speed*5)+Math.random()*50;
+  }
+  g.nextStar-=1;
+  if(g.nextStar<=0){
+    var n=3+Math.floor(Math.random()*4),hy=GROUND-30-Math.random()*70,arc=Math.random()<0.5;
+    for(var i=0;i<n;i++)stars.push({x:W+20+i*26,y:hy-(arc?Math.sin(i/(n-1)*Math.PI)*28:0),a:0});
+    g.nextStar=70+Math.random()*80;
+  }
+}
+function hit(a,b){return a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y}
+
+function update(){
+  t++;
+  if(state!=='play')return;
+  var g=G.game,sp=g.speed*(p.dash>0?1.8:1);
+  g.speed=Math.min(11,4.2+t/900);
+  g.score+=sp*0.12;
+  // fisika pemain
+  p.vy+=0.5;p.y+=p.vy;
+  if(p.y>=GROUND){p.y=GROUND;p.vy=0;p.jumps=0}
+  if(p.dash>0)p.dash--;if(p.dashCd>0)p.dashCd--;if(p.inv>0)p.inv--;
+  p.run+=sp*0.08;
+  [bgA,bgB].forEach(function(c){c.off=(c.off+sp*c.par)%(W)});
+  spawn();
+  var box={x:p.x-11,y:p.y-30,w:22,h:30};
+  for(var i=obs.length-1;i>=0;i--){
+    var o=obs[i];o.x-=sp;
+    if(o.k==='drone'){o.ph+=0.08;o.yy=o.y+Math.sin(o.ph)*10}else o.yy=o.y-o.h;
+    if(o.x<-60){obs.splice(i,1);continue}
+    if(!o.dead&&hit(box,{x:o.x,y:o.yy,w:o.w,h:o.h})){
+      if(p.dash>0){o.dead=true;g.score+=25;puff(o.x+o.w/2,o.yy+o.h/2,14,'#ffb86b');beep(880,0.06)}
+      else if(p.inv<=0){
+        p.lives--;p.inv=90;o.dead=true;puff(p.x,p.y-15,16,'#ff5d7a');beep(160,0.3,'sawtooth',0.06);
+        if(p.lives<=0){over();return}
+      }
+    }
+  }
+  for(var j=stars.length-1;j>=0;j--){
+    var s=stars[j];s.x-=sp;s.a+=0.1;
+    if(s.x<-20){stars.splice(j,1);continue}
+    if(hit(box,{x:s.x-8,y:s.y-8,w:16,h:16})){
+      stars.splice(j,1);g.stars++;g.score+=10;beep(990,0.05,'triangle',0.05);puff(s.x,s.y,5,'#ffd36e');
+      if(g.stars%25===0&&p.lives<5){p.lives++;beep(1200,0.15,'triangle',0.06)}
+    }
+  }
+  for(var k=parts.length-1;k>=0;k--){var q=parts[k];q.x+=q.vx-sp*0.3;q.y+=q.vy;q.vy+=0.15;if(--q.l<=0)parts.splice(k,1)}
+  sStar.textContent=g.stars;sScore.textContent=Math.floor(g.score);
+}
+function over(){
+  state='over';
+  var sc=Math.floor(G.game.score);
+  if(sc>best){best=sc;sBest.textContent=best;try{localStorage.setItem('akaneRunBest',String(best))}catch(e){}}
+}
+
+// ── gambar ──
+function city(c){
+  cx.fillStyle=c.col;
+  for(var r=0;r<2;r++)c.b.forEach(function(b){
+    var x=b.x-c.off+r*W*2-W*0;x=((x%(W*2))+W*2)%(W*2)-40;
+    cx.fillRect(x,GROUND+8-b.h,b.w,b.h+30);
+    if(b.lit>0.4){cx.fillStyle='rgba(255,214,120,.35)';for(var wy=GROUND-b.h+16;wy<GROUND;wy+=14)for(var wx=x+6;wx<x+b.w-6;wx+=10)if((wx*7+wy)%3<1.6)cx.fillRect(wx,wy,4,6);cx.fillStyle=c.col}
+  });
+}
+function draw(){
+  var sky=cx.createLinearGradient(0,0,0,H);sky.addColorStop(0,'#1a1038');sky.addColorStop(1,'#4a2a5e');
+  cx.fillStyle=sky;cx.fillRect(0,0,W,H);
+  cx.fillStyle='#fff3c4';cx.beginPath();cx.arc(400,48,20,0,7);cx.fill();
+  cx.fillStyle='rgba(255,255,255,.6)';for(var i=0;i<30;i++){cx.fillRect((i*97+t*0.05)%W,(i*53)%120,1.5,1.5)}
+  city(bgA);city(bgB);
+  // atap
+  cx.fillStyle='#2b2340';cx.fillRect(0,GROUND,W,H-GROUND);
+  cx.fillStyle='#ff6fa8';cx.fillRect(0,GROUND,W,3);
+  cx.fillStyle='#3a3054';for(var x=-((t*G.game.speed)%40);x<W;x+=40)cx.fillRect(x,GROUND+12,20,4);
+  // bintang
+  stars.forEach(function(s){
+    cx.save();cx.translate(s.x,s.y);cx.rotate(s.a);cx.fillStyle='#ffd36e';cx.beginPath();
+    for(var k=0;k<10;k++){var r=k%2?4:9,a=k*Math.PI/5;cx.lineTo(Math.sin(a)*r,-Math.cos(a)*r)}
+    cx.fill();cx.restore();
+  });
+  // rintangan
+  obs.forEach(function(o){
+    if(o.dead)return;
+    if(o.k==='box'){cx.fillStyle='#8a5a3c';cx.fillRect(o.x,o.yy,o.w,o.h);cx.strokeStyle='#5e3c27';cx.lineWidth=2;cx.strokeRect(o.x+1,o.yy+1,o.w-2,o.h-2);cx.beginPath();cx.moveTo(o.x,o.yy);cx.lineTo(o.x+o.w,o.yy+o.h);cx.stroke()}
+    else if(o.k==='antena'){cx.fillStyle='#9aa3b5';cx.fillRect(o.x+3,o.yy,4,o.h);cx.fillRect(o.x-4,o.yy+8,18,3);cx.fillStyle=(t%30<15)?'#ff3b5c':'#7a1f30';cx.beginPath();cx.arc(o.x+5,o.yy,4,0,7);cx.fill()}
+    else{cx.fillStyle='#4ee1ff';cx.fillRect(o.x,o.yy+4,o.w,6);cx.fillStyle='#c8f6ff';cx.fillRect(o.x-4,o.yy,10,2);cx.fillRect(o.x+o.w-6,o.yy,10,2);cx.fillStyle='#ff3b5c';cx.fillRect(o.x+o.w/2-2,o.yy+10,4,3)}
+  });
+  // partikel
+  parts.forEach(function(q){cx.globalAlpha=Math.max(0,q.l/35);cx.fillStyle=q.c;cx.fillRect(q.x,q.y,3,3)});cx.globalAlpha=1;
+  // pemain (Akane: kucing pink berlari)
+  if(!(p.inv>0&&t%8<4)){
+    var px=p.x,py=p.y,leg=Math.sin(p.run*2)*5,air=p.y<GROUND;
+    if(p.dash>0){cx.fillStyle='rgba(255,184,107,.35)';cx.fillRect(px-40,py-28,30,24)}
+    cx.fillStyle='#ff6fa8';
+    cx.fillRect(px-11,py-24,22,16);                 // badan
+    cx.fillRect(px+4,py-34,14,13);                  // kepala
+    cx.beginPath();cx.moveTo(px+5,py-34);cx.lineTo(px+8,py-41);cx.lineTo(px+11,py-34);cx.fill(); // telinga
+    cx.beginPath();cx.moveTo(px+12,py-34);cx.lineTo(px+15,py-41);cx.lineTo(px+18,py-34);cx.fill();
+    cx.fillStyle='#fff';cx.fillRect(px+12,py-30,3,3);
+    cx.fillStyle='#d9387a';
+    cx.fillRect(px-7,py-8,5,air?6:8+leg*0.6);cx.fillRect(px+3,py-8,5,air?6:8-leg*0.6); // kaki
+    cx.fillRect(px-17,py-24+Math.sin(p.run)*3,8,4); // ekor
+  }
+  // HUD nyawa & dash
+  for(var l=0;l<p.lives;l++){cx.fillStyle='#ff5d7a';cx.font='14px sans-serif';cx.fillText('♥',10+l*16,20)}
+  cx.fillStyle='rgba(255,255,255,.15)';cx.fillRect(W-110,10,100,8);
+  cx.fillStyle=p.dashCd>0?'#8d82ad':'#ffb86b';cx.fillRect(W-110,10,100*(1-p.dashCd/240),8);
+  cx.fillStyle='#fff';cx.font='bold 9px sans-serif';cx.fillText(p.dashCd>0?'DASH':'DASH SIAP',W-110,30);
+  // layar awal / selesai
+  if(state!=='play'){
+    cx.fillStyle='rgba(18,16,28,.7)';cx.fillRect(0,0,W,H);
+    cx.textAlign='center';cx.fillStyle='#ff6fa8';cx.font='900 30px system-ui,sans-serif';
+    cx.fillText(state==='over'?'GAME OVER':'AKANE RUN',W/2,H/2-18);
+    cx.fillStyle='#fff';cx.font='bold 13px system-ui,sans-serif';
+    cx.fillText(state==='over'?('Skor '+Math.floor(G.game.score)+' · Rekor '+best):'Lari di atap, kumpulin bintang!',W/2,H/2+8);
+    cx.fillStyle='#ffd36e';cx.fillText(t%60<40?'TAP UNTUK '+(state==='over'?'MAIN LAGI':'MULAI'):'',W/2,H/2+34);
+    cx.textAlign='left';
+  }
+}
+function loop(){update();draw();requestAnimationFrame(loop)}
+reset();loop();
+})();
+</script>
+</body>
+</html>
