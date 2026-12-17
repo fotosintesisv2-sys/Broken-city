@@ -627,9 +627,11 @@ async function kirimGameHtml(sock, jid, html, judul, trustedSources = []) {
 //    satu pemain nyampe ke papan lawan dalam hitungan detik.
 //    Bot cuma ngatur ajakan, ngirim link, dan mantau relay buat ngumumin hasil.
 // Game disimpen ke data/catur.json biar gak ilang pas bot restart.
-// Halaman catur dilayani dari GitHub lewat rawcdn.githack.com (nyajiin file repo
-// sebagai halaman web). Bisa diganti lewat CATUR_WEB_URL di .env.
-const CATUR_WEB     = env('CATUR_WEB_URL') || 'https://rawcdn.githack.com/fotosintesisv2-sys/Broken-city/__COMMIT__/wa-bot/assets/games/chess.html';
+// Halaman catur dilayani GitHub Pages repo ini (cabang main, folder catur/ = salinan
+// assets/games/chess.html + chess-engine.js). Layanan CDN lain udah dicoba: githack
+// nampilin halaman perantara dulu, statically/jsDelivr nyajiin HTML sebagai teks.
+// Bisa diganti lewat CATUR_WEB_URL di .env.
+const CATUR_WEB     = env('CATUR_WEB_URL') || 'https://fotosintesisv2-sys.github.io/Broken-city/catur/';
 const CATUR_RELAY   = (env('CATUR_RELAY') || 'https://ntfy.sh').replace(/\/+$/, '');
 const CATUR_FILE    = path.join(__dirname, 'data', 'catur.json');
 const CATUR_AJAK_MS = 5 * 60 * 1000;        // ajakan kedaluwarsa
