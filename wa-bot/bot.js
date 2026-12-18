@@ -865,7 +865,7 @@ async function kirimLinkCatur(sock, g, warna, info) {
 async function kirimKartuCatur(sock, g, warna, ke) {
     try {
         const cfg = { mode: 'online', via: 'rtc', hub: await hubKartu.infoKartu(), g: g.id, c: warna || '',
-                      k: warna ? g.kunci[warna] : '', w: namaPemain(g.w), b: namaPemain(g.b) };
+                      k: warna ? g.kunci[warna] : '', w: namaPemain(g.w), b: namaPemain(g.b), jam: g.jam ? g.jam.total : 0 };
         const judul = warna
             ? `♟ Catur vs ${namaPemain(g[warna === 'w' ? 'b' : 'w'])} · kamu ${warna === 'w' ? 'putih' : 'hitam'} · buka di WhatsApp Android`
             : `♟ Nonton catur ${namaPemain(g.w)} vs ${namaPemain(g.b)} · buka di WhatsApp Android`;
@@ -884,10 +884,114 @@ function hasilCatur(C, g) {
     }[C.status(s)]?.() || null;
 }
 
+// ── Jam catur (kayak chess.com: 1 / 3 / 5 / 10 menit per pemain, tanpa tambahan per langkah) ──
+// g.jam = { total, w, b, at } — w/b = sisa waktu (ms) per warna, at = kapan jam warna
+// yang lagi jalan mulai jalan (null = jam diam). Jam baru jalan setelah dua-duanya
+// jalan langkah pertama. Server yang ngitung (kartu cuma nampilin), dan jam diam
+// selama server kartunya mati, jadi gak ada yang kalah waktu gara-gara bot restart.
+const CATUR_MENIT = [1, 3, 5, 10];
+const giliranCatur = (g) => (g.n % 2 ? 'b' : 'w');
+function sisaJamCatur(g, c, now = Date.now()) {
+    if (!g.jam) return 0;
+    return Math.max(0, g.jam[c] - (g.jam.at && giliranCatur(g) === c ? now - g.jam.at : 0));
+}
+function pesanJamCatur(g) {
+    const now = Date.now();
+    return { t: 'jam', w: sisaJamCatur(g, 'w', now), b: sisaJamCatur(g, 'b', now), j: g.jam.at ? giliranCatur(g) : '' };
+}
+function hentikanJamCatur(g) {
+    if (!g.jam?.at) return;
+    const c = giliranCatur(g);
+    g.jam[c] = sisaJamCatur(g, c); g.jam.at = null;
+}
+/** Warna ini masih punya bidak yang cukup buat skakmat? (cuma raja / raja + 1 kuda/gajah = gak cukup) */
+function bisaSkakmatCatur(C, s, c) {
+    const sisa = s.b.filter(p => p && C.colorOf(p) === c && p.toLowerCase() !== 'k');
+    return !(sisa.length === 0 || (sisa.length === 1 && /[nb]/i.test(sisa[0])));
+}
+/** Waktu warna c habis: kalah, kecuali lawannya udah gak bisa skakmat (remis). */
+function waktuHabisCatur(g, c) {
+    const C = mesinCatur();
+    if (!C || !caturData.main.includes(g)) return;
+    const lawan = c === 'w' ? 'b' : 'w';
+    const remis = !bisaSkakmatCatur(C, C.parse(g.fen), lawan);
+    g.jam[c] = 0; g.jam.at = null;
+    g.akhir = { t: 'waktu', c, r: remis ? 1 : 0 };
+    siaranCatur(g.id, pesanJamCatur(g));
+    siaranCatur(g.id, g.akhir);
+    const teks = remis
+        ? `⏰ Waktu ${tagPemain(g[c])} habis, tapi ${tagPemain(g[lawan])} udah gak punya bidak buat skakmat. 🤝 Remis`
+        : `⏰ Waktu ${tagPemain(g[c])} habis. ${tagPemain(g[lawan])} menang!`;
+    akhiriCatur(_sockCatur, g, teks).catch(e => console.warn('♟ [catur] gagal nutup game (waktu):', e?.message));
+}
+/** Dicek tiap 0,5 detik: jam siapa yang udah habis. Selama hub mati, jamnya ditahan. */
+function cekJamCatur() {
+    const now = Date.now();
+    for (const g of [...caturData.main]) {
+        if (g.mode !== 'kartu' || !g.jam?.at) continue;
+        if (!hubNyala()) { g.jam.at = now; continue; }
+        if (sisaJamCatur(g, giliranCatur(g), now) <= 0) waktuHabisCatur(g, giliranCatur(g));
+    }
+}
+// bot baru nyala: waktu selama bot mati gak dihitung
+for (const g of caturData.main) if (g.jam?.at) g.jam.at = Date.now();
+setInterval(cekJamCatur, 500).unref?.();
+
+// ── Tawaran seri ──
+// g.seri = { c } = warna c lagi nawarin seri. Lawannya yang mutusin (terima/tolak).
+// Tawaran gugur kalau lawannya malah jalan (kayak di chess.com). Satu pemain cuma
+// boleh nawarin lagi setelah ada 2 langkah sejak tawaran terakhirnya, biar gak nyepam.
+const pesanSeriGrup = (g, teks, ...p) => {
+    if (!_sockCatur) return;
+    _sockCatur.sendMessage(g.gid, { text: teks, mentions: p.map(x => x.jid).filter(Boolean) })
+        .catch(e => console.warn('♟ [catur] gagal kirim info seri:', e?.message));
+};
+/**
+ * Pemain warna c pencet "seri" (kartu) / ketik .chess seri.
+ * Kalau lawannya udah nawarin duluan = nerima. Return { s: teks buat pemainnya, umum: udah diumumin di grup }.
+ */
+async function tawarSeriCatur(sock, g, c) {
+    if (!caturData.main.includes(g)) return { s: '🤷 Game-nya udah selesai.' };
+    const lawan = c === 'w' ? 'b' : 'w';
+    if (g.seri?.c === lawan) return jawabSeriCatur(sock, g, c, true);
+    if (g.seri?.c === c) return { s: '⏳ Tawaran serimu masih nunggu dijawab lawan.' };
+    const terakhir = g.seriN?.[c];
+    if (typeof terakhir === 'number' && g.n - terakhir < 2) return { s: '⏳ Tunggu ada langkah lagi sebelum nawarin seri lagi.' };
+    g.seri = { c }; g.seriN = { ...(g.seriN || {}), [c]: g.n };
+    simpanCatur();
+    if (g.mode === 'kartu') siaranCatur(g.id, { t: 'seri', c });
+    pesanSeriGrup(g, `🤝 ${tagPemain(g[c])} nawarin seri ke ${tagPemain(g[lawan])}.\n${tagPemain(g[lawan])}: terima → *.chess seri* (atau tombol di kartu) · tolak → *.chess seri tolak*\n> kalau kamu jalan, tawarannya dianggap ditolak`,
+        g[c], g[lawan]);
+    return { s: '🤝 Tawaran seri dikirim. Nunggu lawan nerima.', umum: true };
+}
+/** Jawab tawaran seri lawan. terima=true → game selesai remis. */
+async function jawabSeriCatur(sock, g, c, terima) {
+    const lawan = c === 'w' ? 'b' : 'w';
+    if (!caturData.main.includes(g)) return { s: '🤷 Game-nya udah selesai.' };
+    if (g.seri?.c !== lawan) return { s: '🤷 Lawanmu lagi gak nawarin seri.' };
+    g.seri = null;
+    if (!terima) {
+        simpanCatur();
+        if (g.mode === 'kartu') siaranCatur(g.id, { t: 'seri', c: lawan, x: 'tolak' });
+        pesanSeriGrup(g, `🙅 ${tagPemain(g[c])} nolak tawaran seri ${tagPemain(g[lawan])}. Lanjut main!`, g[c], g[lawan]);
+        return { s: '🙅 Tawaran serinya ditolak.', umum: true };
+    }
+    g.akhir = { t: 'remis', c };
+    if (g.mode === 'kartu') siaranCatur(g.id, g.akhir);
+    else await kirimKeRelayCatur(g, { t: 'remis', c }).catch(e => console.warn('♟ [catur] gagal kirim seri ke relay:', e?.message));
+    await akhiriCatur(sock, g, `🤝 Remis: ${tagPemain(g[c])} nerima tawaran seri ${tagPemain(g[lawan])}`);
+    return { s: '🤝 Seri diterima, game selesai remis.', umum: true };
+}
+
 // ── Catur mode kartu: pesan dari kartu lewat hub ──
 // Kartu → bot : {t:'join', g:<id game>, c:'w'|'b'|'' (penonton), k:<kunci pemain>}
 //               {t:'mv', n, u:<uci>, c}   {t:'resign', c}   {t:'sync'}
+//               {t:'seri', a:'tawar'|'terima'|'tolak'}
 // Bot → kartu : {t:'mv', n, u, c, f}  {t:'resign', c}  {t:'hi', c}  {t:'err', why}
+//               {t:'jam', w, b, j}  (sisa ms per warna, j = jam yang lagi jalan)
+//               {t:'seri', c}  (c nawarin seri)   {t:'seri', c, x:'tolak'|'lewat'}  (tawarannya gugur)
+//               {t:'remis', c}  (c nerima seri)   {t:'waktu', c, r}  (waktu c habis, r=1 → remis)
+//               {t:'say', s}  (info buat pemain itu doang)
 // Tiap kartu nyambung / minta sync, semua langkah dikirim ulang dari awal; kartu
 // nyuekin yang udah dia punya. Langkah cuma diterima dari pemain yang gilirannya,
 // dengan nomor urut yang pas, dan sah menurut mesin catur.
@@ -897,6 +1001,9 @@ function siaranCatur(id, obj) { for (const k of ruangCatur.get(id) || []) k.kiri
 function ulangLangkahCatur(k, g) {
     (g.langkah || []).forEach((u, i) => k.kirim({ t: 'mv', n: i, u, c: i % 2 ? 'b' : 'w' }));
     if (g.nyerah) k.kirim({ t: 'resign', c: g.nyerah });
+    if (g.akhir) k.kirim(g.akhir);
+    if (g.seri && caturData.main.includes(g)) k.kirim({ t: 'seri', c: g.seri.c });
+    if (g.jam) k.kirim(pesanJamCatur(g));
     for (const x of ruangCatur.get(g.id) || []) if (x !== k && x.data.c) k.kirim({ t: 'hi', c: x.data.c });
 }
 function tutupHubCatur(k) {
@@ -933,15 +1040,32 @@ function pesanHubCatur(k, m) {
         const s0 = C.parse(g.fen);
         const mv = m.c === c && m.n === g.n && s0.turn === c && typeof m.u === 'string' ? C.fromUci(s0, m.u) : null;
         if (!mv) { ulangLangkahCatur(k, g); return; }       // gak sah / ketinggalan: samain papannya
+        const now = Date.now();
+        if (g.jam?.at) {                                     // potong waktu yang kepakai buat langkah ini
+            g.jam[c] -= now - g.jam.at;
+            if (g.jam[c] <= 0) { waktuHabisCatur(g, c); return; }
+        }
         const u = C.uci(mv);
-        g.prevFen = g.fen; g.fen = C.fen(C.play(s0, mv)); g.last = u; g.langkah.push(u); g.n++; g.at = Date.now();
+        g.prevFen = g.fen; g.fen = C.fen(C.play(s0, mv)); g.last = u; g.langkah.push(u); g.n++; g.at = now;
+        if (g.jam) g.jam.at = g.n >= 2 ? now : null;         // jam jalan setelah dua-duanya jalan sekali
+        const seriGugur = g.seri && g.seri.c !== c ? g.seri.c : null;   // lawan yang ditawarin malah jalan
+        if (seriGugur) g.seri = null;
         simpanCatur();
         siaranCatur(g.id, { t: 'mv', n: g.n - 1, u, c, f: g.fen });
+        if (g.jam) siaranCatur(g.id, pesanJamCatur(g));
+        if (seriGugur) siaranCatur(g.id, { t: 'seri', c: seriGugur, x: 'lewat' });
         const hasil = hasilCatur(C, g);
         if (hasil) akhiriCatur(_sockCatur, g, hasil).catch(e => console.warn('♟ [catur] gagal nutup game:', e?.message));
         return;
     }
-    if (m.t === 'resign') nyerahCatur(_sockCatur, g, c).catch(e => console.warn('♟ [catur] gagal nyerah:', e?.message));
+    if (m.t === 'resign') { nyerahCatur(_sockCatur, g, c).catch(e => console.warn('♟ [catur] gagal nyerah:', e?.message)); return; }
+    if (m.t === 'seri') {
+        const jalan = m.a === 'tolak' ? jawabSeriCatur(_sockCatur, g, c, false)
+                    : m.a === 'terima' ? jawabSeriCatur(_sockCatur, g, c, true)
+                    : tawarSeriCatur(_sockCatur, g, c);
+        jalan.then(r => { if (caturData.main.includes(g)) k.kirim({ t: 'say', s: r.s }); })
+            .catch(e => console.warn('♟ [catur] gagal proses seri:', e?.message));
+    }
 }
 /** Satu pemain nyerah (dari kartu, halaman, atau .chess nyerah): kabarin papan, umumin ke grup. */
 async function nyerahCatur(sock, g, warna) {
@@ -990,6 +1114,7 @@ async function pantauCatur(sock) {
                 const mv = C.fromUci(s0, m.u);
                 if (!mv) continue;
                 g.prevFen = g.fen; g.fen = C.fen(C.play(s0, mv)); g.last = C.uci(mv); g.n++;
+                if (g.seri && g.seri.c !== m.c) g.seri = null;      // yang ditawarin seri malah jalan
             }
             if (nyerah) {
                 const kalah = g[nyerah], menang = g[nyerah === 'w' ? 'b' : 'w'];
@@ -1015,6 +1140,8 @@ function stopPantauCatur() { clearInterval(_pantauCaturTimer); _pantauCaturTimer
 async function akhiriCatur(sock, g, teks) {
     if (!caturData.main.includes(g)) return;
     caturData.main = caturData.main.filter(x => x !== g);
+    g.seri = null;
+    if (g.jam?.at) { hentikanJamCatur(g); if (g.mode === 'kartu') siaranCatur(g.id, pesanJamCatur(g)); }
     simpanCatur();
     if (g.mode === 'kartu') {
         // kartu yang nyambung telat masih bisa liat posisi akhirnya selama 1 jam
@@ -5358,7 +5485,8 @@ const MENU_SECTIONS = [
         ['.akanerun',        'Akane Run: kucing lari di atap, lompat & dash'],
         ['.zombie',          'Dead Floor: bertahan dari wave zombie di gedung gelap'],
         ['.chess bot',       'Catur lawan bot, main di chat ini'],
-        ['.chess @user',     'Ajak orang main catur (grup), papannya langsung kehubung'],
+        ['.chess @user [1|3|5|10]', 'Ajak orang main catur (grup), pakai timer, papannya langsung kehubung'],
+        ['.chess seri',      'Tawarin / terima seri (lawan harus nerima)'],
         ['.chess terima / .chess tolak', 'Jawab ajakan catur'],
         ['.chess papan',     'Minta link papan caturmu lagi'],
         ['.chess nyerah',    'Ngaku kalah'],
@@ -7998,7 +8126,7 @@ async function startBot() {
                 const sub = lower.split(/\s+/)[1] || '';
                 const aku = pemainDariJid([rawSenderJid, isGroup ? msg.key.participantAlt : (msg.key.fromMe ? null : msg.key.remoteJidAlt),
                     ...(msg.key.fromMe ? [sock.user?.id, sock.user?.lid] : [])], { jid: rawSenderJid, nama: msg.pushName || '' });
-                const target = sub.startsWith('@') || !sub ? targetsFromMsg()[0] : null;
+                const target = sub.startsWith('@') || !sub || /^\d/.test(sub) ? targetsFromMsg()[0] : null;
 
                 if (sub === 'bot') {
                     const cdG = cooldown(senderNum, 'game', CD.game);
@@ -8022,7 +8150,11 @@ async function startBot() {
                     if (hubNyala()) {
                         g.mode = 'kartu'; g.langkah = [];
                         g.kunci = { w: randomBytes(12).toString('hex'), b: randomBytes(12).toString('hex') };
+                        // ajakan lama (sebelum ada timer) gak punya .menit → tanpa jam kayak dulu
+                        if (ajak.menit) { const ms = ajak.menit * 60000; g.jam = { total: ms, w: ms, b: ms, at: null }; }
                     }
+                    const infoJam = g.jam ? `⏱ ${ajak.menit} menit per pemain · jam mulai jalan setelah dua-duanya jalan sekali`
+                        : ajak.menit ? '⏱ Tanpa timer (server kartu bot lagi mati, jadi pakai link)' : '⏱ Tanpa timer';
                     caturData.ajak = caturData.ajak.filter(a => !samaOrang(a.dari, w) && !samaOrang(a.dari, b) && !samaOrang(a.ke, w) && !samaOrang(a.ke, b));
                     caturData.main.push(g);
                     simpanCatur();
@@ -8033,12 +8165,13 @@ async function startBot() {
                         await sock.sendMessage(g.gid, { text: kartu('♟ CATUR MULAI', [
                             `♔ Putih  ${tagPemain(w)}`,
                             `♚ Hitam  ${tagPemain(b)}`,
+                            infoJam,
                             '',
                             'Kartu papan udah dikirim ke chat pribadi kalian. Papannya langsung kehubung, putih jalan duluan.',
                             ...gagalKirim.map(p => `⚠️ Kartu buat ${tagPemain(p)} gak kekirim. Chat bot dulu, terus ketik .chess papan`),
                             '',
                             '👀 Kartu buat nonton ada di bawah.',
-                        ], 'kartu game cuma kebuka di WhatsApp Android · hasilnya diumumin di sini · nyerah: tombol di kartu atau .chess nyerah'),
+                        ], 'kartu game cuma kebuka di WhatsApp Android · hasilnya diumumin di sini · nyerah / seri: tombol di kartu, atau .chess nyerah / .chess seri'),
                         mentions: [w.jid, b.jid].filter(Boolean) }).catch(e => console.warn('♟ [catur] gagal umumin:', e?.message));
                         await kirimKartuCatur(sock, g, null, g.gid);
                         return;
@@ -8049,12 +8182,13 @@ async function startBot() {
                     await sock.sendMessage(g.gid, { text: kartu('♟ CATUR MULAI', [
                         `♔ Putih  ${tagPemain(w)}`,
                         `♚ Hitam  ${tagPemain(b)}`,
+                        infoJam,
                         '',
                         'Link papan udah dikirim ke chat pribadi kalian. Papan kalian langsung kehubung, putih jalan duluan.',
                         ...gagalKirim.map(p => `⚠️ Link buat ${tagPemain(p)} gak kekirim. Chat bot dulu, terus ketik .chess papan`),
                         '',
                         `👀 Mau nonton: ${linkCatur(g, null)}`,
-                    ], 'hasilnya diumumin di sini · nyerah: tombol di halaman atau .chess nyerah'),
+                    ], 'hasilnya diumumin di sini · nyerah: tombol di halaman atau .chess nyerah · seri: .chess seri'),
                     mentions: [w.jid, b.jid].filter(Boolean) }).catch(e => console.warn('♟ [catur] gagal umumin:', e?.message));
                     return;
                 }
@@ -8085,6 +8219,19 @@ async function startBot() {
                     return;
                 }
 
+                if (sub === 'seri' || sub === 'draw' || sub === 'remis') {
+                    const ada = caturDari(aku.ids);
+                    if (!ada) { await balas('🤷 Kamu lagi gak main catur.'); return; }
+                    const { g, warna } = ada;
+                    const kata = lower.split(/\s+/)[2] || '';
+                    const r = /^(tolak|gak|ga|nggak|enggak|no)$/.test(kata) ? await jawabSeriCatur(sock, g, warna, false)
+                            : /^(terima|ya|iya|ok|oke|yes)$/.test(kata) ? await jawabSeriCatur(sock, g, warna, true)
+                            : await tawarSeriCatur(sock, g, warna);
+                    // yang udah diumumin di grup game-nya gak usah dibales dobel di situ
+                    if (!(r.umum && jidChat === g.gid)) await balas(r.s);
+                    return;
+                }
+
                 if (sub === 'papan') {
                     const ada = caturDari(aku.ids);
                     if (!ada) { await balas('🤷 Kamu lagi gak main catur.'); return; }
@@ -8111,11 +8258,25 @@ async function startBot() {
                     if (samaOrang(lawan, aku)) { await balas('🙃 Gak bisa ngajak diri sendiri. Lawan bot aja: `.chess bot`'); return; }
                     if (caturDari(aku.ids)) { await balas('⚠️ Kamu masih main catur. Selesaiin dulu atau `.chess nyerah`.'); return; }
                     if (caturDari(lawan.ids)) { await balas(`⚠️ ${namaPemain(lawan)} lagi main catur sama orang lain.`); return; }
+                    // waktu: .chess @orang [1|3|5|10|santai], default 10 menit kayak chess.com
+                    const kataWaktu = lower.split(/\s+/).slice(1).filter(x => !x.startsWith('@'));
+                    let menit = 10;
+                    for (const x of kataWaktu) {
+                        const mm = x.match(/^(\d{1,3})(m|mnt|menit)?$/);
+                        if (/^(santai|bebas|tanpa|0)$/.test(x)) { menit = 0; break; }
+                        if (mm) {
+                            menit = +mm[1];
+                            if (!CATUR_MENIT.includes(menit)) { await balas(`❌ Waktunya cuma bisa ${CATUR_MENIT.join(' / ')} menit, atau *santai* (tanpa timer).\nContoh: \`.chess @orang 5\``); return; }
+                            break;
+                        }
+                    }
                     caturData.ajak = caturData.ajak.filter(a => !samaOrang(a.dari, aku));   // satu ajakan per orang
-                    caturData.ajak.push({ gid: jidChat, dari: aku, ke: lawan, at: Date.now() });
+                    caturData.ajak.push({ gid: jidChat, dari: aku, ke: lawan, at: Date.now(), menit });
                     simpanCatur();
+                    const jenisWaktu = menit === 0 ? 'Santai, tanpa timer' : `${menit} menit per pemain${hubNyala() ? '' : ' (timer cuma jalan di kartu, server kartunya lagi mati)'}`;
                     const s = await sock.sendMessage(jidChat, { text: kartu('♟ TANTANGAN CATUR', [
                         `${tagPemain(aku)} ngajak ${tagPemain(lawan)} main catur!`,
+                        `⏱ ${jenisWaktu}`,
                         '',
                         `${tagPemain(lawan)}, ketik *.chess terima* atau *.chess tolak*`,
                     ], `berlaku 5 menit · tiap pemain dapet ${hubNyala() ? 'kartu' : 'link'} papan di chat pribadi, papannya langsung kehubung`),
@@ -8126,9 +8287,13 @@ async function startBot() {
 
                 const teksCatur = kartu('♟ CATUR', [
                     '`.chess bot`  lawan bot, main di chat ini',
-                    '`.chess @orang`  ajak orang (di grup)',
+                    '`.chess @orang`  ajak orang (di grup), 10 menit',
+                    '`.chess @orang 1` / `3` / `5` / `10`  pilih waktunya',
+                    '`.chess @orang santai`  tanpa timer',
                     '`.chess terima` / `.chess tolak`  jawab ajakan',
                     '`.chess papan`  minta papanmu dikirim lagi',
+                    '`.chess seri`  tawarin / terima seri',
+                    '`.chess seri tolak`  tolak tawaran seri',
                     '`.chess nyerah`  ngaku kalah',
                 ], (hubNyala()
                     ? 'lawan orang: tiap pemain dapet kartu papan di chat pribadi, papannya langsung kehubung'
