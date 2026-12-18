@@ -562,6 +562,181 @@ async function bikinStickerBrat(teks, out) {
 }
 
 // ============================================================
+//  BALASAN NOTES ALA INSTAGRAM (.ignotes)
+// ============================================================
+// Gambar 1080x1406: lembar balasan note (nama · waktu, foto profil bulat,
+// gelembung note, kolom "Balas ke ...", keyboard). Bagian yang tetap (lembar
+// putih, kolom balas + emoji, keyboard) udah jadi di assets/ignotes/template.png
+// (dibikin buat_template.py — angka posisinya harus sama dengan IGN di bawah).
+// Sisanya digambar ffmpeg: latar = foto diblur & digelapin, foto bulat, gelembung
+// tumpul (geq), teks Inter, emoji dari Twemoji. Gambarnya datar (gak miring 3D)
+// dan gak ada logo Instagram.
+const IGN_TEMPLATE = path.join(__dirname, 'assets', 'ignotes', 'template.png');
+const FONT_INTER   = path.join(FONT_DIR, 'Inter-Regular.otf');
+const FONT_INTER_B = path.join(FONT_DIR, 'Inter-SemiBold.otf');
+const IGN = {
+    W: 1080, H: 1406,
+    KEPALA_Y: 404, KEPALA_PX: 34, KEPALA_MAX: 980,       // "nama · N detik" (tengah)
+    AV: 180, AV_X: 56, AV_CY: 568,                         // foto profil bulat
+    BUB_X: 268, BUB_ATAS: 440, BUB_BAWAH: 730,            // gelembung note
+    BUB_R: 34, BUB_PADX: 30, BUB_PADY: 24, BUB_TEKS_MAX: 640,
+    TEKS_PX: [40, 36, 32, 30, 27, 24, 22], BARIS_MAKS: 4, SPASI: 1.32,
+    BALAS_X: 78, BALAS_Y: 802, BALAS_PX: 34, BALAS_MAX: 580,  // di kolom balas template
+    NAMA_MAKS: 24, PESAN_MAKS: 120,
+};
+
+/**
+ * ukurKata ngukur spasi = lebar "H H" − "HH" (cuma lebar karakter spasinya),
+ * padahal jarak tinta antarkata = spasi + sisi kosong kanan/kiri huruf. Di Inter
+ * sisi kosong itu lumayan, jadi tanpa ini kata-katanya kelihatan nempel.
+ * Di sini spasi diukur sebagai jarak tinta: lebar "o o" − 2 × lebar "o" (huruf
+ * bulat, sisi kosongnya sedang — "H" kegedean, kata jadi kerenggangan).
+ */
+async function ignUkurKata(words, font, px) {
+    const [M, [h1, h2]] = await Promise.all([ukurKata(words, font, px, 0, 'H'), ukurTeks(['o', 'o o'], font, px)]);
+    if (h1 && h2 && h2.w - 2 * h1.w > M.space) M.space = h2.w - 2 * h1.w;
+    return M;
+}
+
+/** Ukur satu potong teks (boleh emoji) di ukuran px. */
+async function ignUkur(teks, font, px) {
+    const M = await ignUkurKata(teks.split(' ').filter(Boolean), font, px);
+    const w = M.words.reduce((a, x) => a + x.w, 0) + M.space * Math.max(0, M.words.length - 1);
+    return { M, w };
+}
+
+/**
+ * Pecah teks jadi kata. Kata panjang (mis. "wkwkwkwk…") dipotong tiap 6 huruf
+ * biar bisa turun baris di mana aja; potongan lanjutan ditandai sambung (digambar
+ * nempel tanpa spasi). Emoji dihitung satu (emoji gabungan/skin tone gak kebelah).
+ * @returns {{teks: string, sambung: boolean}[]}
+ */
+const ignPecahKata = (teks) => teks.split(' ').filter(Boolean).flatMap(k => {
+    const h = pecahEmoji(k).flatMap(sg => sg.type === 'emoji' ? [sg.value] : [...sg.value]);
+    const out = [];
+    for (let i = 0; i < h.length; i += 6) out.push({ teks: h.slice(i, i + 6).join(''), sambung: i > 0 });
+    return out;
+});
+
+/**
+ * @param {{foto: string|null, nama: string, pesan: string, detik: number, out: string}} o
+ *        foto = path gambar (latar & foto profil); null → latar polos + huruf depan nama.
+ */
+async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
+    if (!fs.existsSync(IGN_TEMPLATE)) throw new Error('file assets/ignotes/template.png belum ada di bot');
+    const yAlign = await dtYAlign();
+    const ops = [];
+
+    const kataPesan = ignPecahKata(pesan);
+    const REF = IGN.TEKS_PX[0];
+    const [kN, kS, kB, kP] = await Promise.all([
+        ignUkur(nama, FONT_INTER_B, IGN.KEPALA_PX),
+        ignUkur(`· ${detik} detik`, FONT_INTER, IGN.KEPALA_PX),
+        ignUkur(`Balas ke ${[...nama.split(' ')[0]].slice(0, 16).join('')}`, FONT_INTER, IGN.BALAS_PX),
+        ignUkurKata(kataPesan.map(x => x.teks), FONT_INTER, REF),
+    ]);
+
+    // Kepala: nama tebal hitam + "· N detik" abu, di tengah. Kekecilan kalau kepanjangan.
+    const kk = Math.min(1, IGN.KEPALA_MAX / (kN.w + kN.M.space + kS.w));
+    const lebarKepala = (kN.w + kN.M.space + kS.w) * kk;
+    const yKepala = IGN.KEPALA_Y - kN.M.refH * kk / 2;
+    let x = (IGN.W - lebarKepala) / 2;
+    opsBaris(ops, kN.M, kN.M.words, kk, x, kN.M.space * kk, yKepala, { font: FONT_INTER_B, size: Math.round(IGN.KEPALA_PX * kk), color: '0x111111' });
+    x += (kN.w + kN.M.space) * kk;
+    opsBaris(ops, kS.M, kS.M.words, kk, x, kS.M.space * kk, yKepala, { font: FONT_INTER, size: Math.round(IGN.KEPALA_PX * kk), color: '0x8e8e8e' });
+
+    // "Balas ke ..." di kolom balas.
+    const kb = Math.min(1, IGN.BALAS_MAX / kB.w);
+    opsBaris(ops, kB.M, kB.M.words, kb, IGN.BALAS_X, kB.M.space * kb, IGN.BALAS_Y - kB.M.refH * kb / 2,
+        { font: FONT_INTER, size: Math.round(IGN.BALAS_PX * kb), color: '0x8e8e8e' });
+
+    // Isi note: ukuran terbesar yang muat ≤ BARIS_MAKS baris (rata kiri).
+    // jarak(i) = jarak sebelum kata ke-i kalau masih sebaris (potongan sambung: rapet).
+    const jarak = (i, k) => (kataPesan[i].sambung ? kP.gap : kP.space) * k;
+    const bungkus = (k) => {
+        const lines = [[]];
+        let cur = 0;
+        kP.words.forEach((w, i) => {
+            const ww = w.w * k, sp = jarak(i, k);
+            if (lines[lines.length - 1].length && cur + sp + ww > IGN.BUB_TEKS_MAX) { lines.push([]); cur = 0; }
+            cur += (lines[lines.length - 1].length ? sp : 0) + ww;
+            lines[lines.length - 1].push(i);
+        });
+        return lines;
+    };
+    let px = IGN.TEKS_PX[IGN.TEKS_PX.length - 1], baris = bungkus(px / REF);
+    for (const s of IGN.TEKS_PX) { const l = bungkus(s / REF); if (l.length <= IGN.BARIS_MAKS) { px = s; baris = l; break; } }
+    if (baris.length > IGN.BARIS_MAKS) throw new Error('pesannya kepanjangan buat gelembung note');
+    const k = px / REF;
+    const lh = px * IGN.SPASI;
+    const lebarBaris = baris.map(idx => idx.reduce((a, j, n) => a + kP.words[j].w * k + (n ? jarak(j, k) : 0), 0));
+    const bw = Math.round(Math.max(...lebarBaris, 60) + IGN.BUB_PADX * 2);
+    const bh = Math.round(baris.length * lh + IGN.BUB_PADY * 2);
+    const by = Math.round(Math.min(Math.max(IGN.AV_CY - bh / 2, IGN.BUB_ATAS), IGN.BUB_BAWAH - bh));
+    baris.forEach((idx, i) => {
+        let bx = IGN.BUB_X + IGN.BUB_PADX;
+        idx.forEach((j, n) => {
+            if (n) bx += jarak(j, k);
+            opsBaris(ops, kP, [kP.words[j]], k, bx, 0, by + IGN.BUB_PADY + i * lh + (lh - kP.refH * k) / 2,
+                { font: FONT_INTER, size: px, color: '0x111111' });
+            bx += kP.words[j].w * k;
+        });
+    });
+
+    const files = [], emojiFiles = [];
+    try {
+        const args = ['-v', 'error', '-y'];
+        if (foto) args.push('-i', foto); else args.push('-f', 'lavfi', '-i', `color=c=0x5a5d72:s=${IGN.W}x${IGN.H}:d=1`);
+        args.push('-i', IGN_TEMPLATE);
+        if (foto) args.push('-i', foto); else args.push('-f', 'lavfi', '-i', `color=c=0xc5c7d0:s=${IGN.AV}x${IGN.AV}:d=1`);
+        const A = IGN.AV, rA = A / 2;
+        const bulat = `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*clip(${rA}-hypot(X-${rA - 0.5},Y-${rA - 0.5})+0.5,0,1)'`;
+        let avatar;
+        if (foto) avatar = `[2:v]scale=${A}:${A}:force_original_aspect_ratio=increase,crop=${A}:${A},setsar=1,${bulat}[av]`;
+        else {
+            const awal = ([...nama].find(c => /[\p{L}\p{N}]/u.test(c)) || '?').toUpperCase();
+            const f = drawTextFile(awal); files.push(f);
+            avatar = `[2:v]drawtext=${dtFont(FONT_INTER_B)}${dtText(f)}:fontsize=84:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2,${bulat}[av]`;
+        }
+        const R = Math.min(IGN.BUB_R, bh / 2);
+        const tumpul = `255*clip(${R}+0.5-hypot(max(0,max(${R}-X,X-(W-1-${R}))),max(0,max(${R}-Y,Y-(H-1-${R})))),0,1)`;
+        const graph = [
+            `[0:v]scale=${IGN.W}:${IGN.H}:force_original_aspect_ratio=increase,crop=${IGN.W}:${IGN.H},setsar=1,` +
+                `boxblur=36:2,eq=brightness=-0.16:saturation=0.85,format=rgba[bg]`,
+            avatar,
+            `color=c=0xefeff5:s=${bw}x${bh}:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${tumpul}'[bub]`,
+            `[bg][1:v]overlay=0:0:format=rgb[t1]`,
+            `[t1][av]overlay=${IGN.AV_X}:${IGN.AV_CY - rA}:format=rgb[t2]`,
+            `[t2][bub]overlay=${IGN.BUB_X}:${by}:format=rgb[t3]`,
+        ];
+        const draw = ops.filter(o => o.text).map(o => {
+            const f = drawTextFile(o.text); files.push(f);
+            return `drawtext=${dtFont(o.font)}${dtText(f)}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}`;
+        });
+        graph.push(`[t3]${draw.length ? draw.join(',') : 'null'}[t4]`);
+        let last = 't4', n = 2;
+        const unduhan = new Map();   // emoji → path (emoji yang sama cukup diunduh sekali)
+        for (const o of ops.filter(o => o.emoji)) {
+            if (!unduhan.has(o.emoji)) {
+                let p = null;
+                try { p = await ambilEmoji(o.emoji); emojiFiles.push(p); } catch (e) { console.warn('[emoji] gagal ambil', o.emoji, e.message); }
+                unduhan.set(o.emoji, p);
+            }
+            const p = unduhan.get(o.emoji);
+            if (!p) continue;
+            n++;
+            args.push('-i', p);
+            graph.push(`[${n}:v]scale=${o.size}:${o.size}[e${n}]`, `[${last}][e${n}]overlay=${o.x}:${o.y}[t${n + 2}]`);
+            last = `t${n + 2}`;
+        }
+        args.push('-filter_complex', graph.join(';'), '-map', `[${last}]`, '-frames:v', '1', '-pix_fmt', 'yuvj444p', '-q:v', '2', out);
+        await execFileP('ffmpeg', args, { timeout: 60000 });
+        if (!fs.existsSync(out) || fs.statSync(out).size < 1000) throw new Error('hasil gambarnya kosong');
+        return out;
+    } finally { clean(...files, ...emojiFiles); }
+}
+
+// ============================================================
 //  GAME HTML DI DALAM CHAT (.game)
 // ============================================================
 // Game HTML dikirim sebagai kartu "AI rich response" yang dirender WhatsApp
@@ -5644,6 +5819,7 @@ const CD = {
     agif:        60,  // .agif — tiap gambar ±1 menit GPU laptop
     storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
     react:       10,  // .react — sampai 20 pesan stiker sekali jalan
+    ignotes:     10,  // .ignotes — 1 render ffmpeg ±1 dtk
 };
 
 // ============================================================
@@ -5837,6 +6013,7 @@ const MENU_SECTIONS = [
         ['.imgcrop <rasio>', '1:1, 16:9, 9:16, 4:3'],
         ['.meme <teks>',     'Bikin meme (ada juga .memetop & .meme2)'],
         ['.teks <teks>',     'Tempel tulisan di foto/video'],
+        ['.ignotes <nama>|<pesan>', 'Gambar balasan notes ala IG (foto = foto profilnya)'],
         ['.toanime',         'Efek kartun'],
         ['.getpp @user',     'Ambil foto profil orang'],
         ['.qr <teks>',       'Bikin QR code'],
@@ -9492,6 +9669,45 @@ async function startBot() {
             }
 
 
+
+            // .ignotes nama | pesan — gambar balasan note ala Instagram. Foto (caption /
+            // reply) jadi foto profil + latar blur; tanpa foto → foto profil WA pengirim,
+            // gak ada juga → huruf depan nama. Tanpa "|" → nama = nama WA pengirim.
+            if (/^\.ignotes(\s|$)/.test(lower) || /^\.ignotes(\s|$)/.test(capLow)) {
+                const rawCmd = /^\.ignotes(\s|$)/.test(lower) ? text : capRaw;
+                const isi = rawCmd.slice(8).replace(/\s+/g, ' ').trim();
+                const bantuan = caraPakai('.ignotes <nama> | <pesan>',
+                    'Kirim/reply foto (jadi foto profilnya). Contoh: .ignotes alya | kapan bisa deket lagi 😔\n' +
+                    '> tanpa foto = foto profil WA kamu · tanpa "|" = nama WA kamu');
+                const bagi = isi.indexOf('|');
+                let nama = bagi >= 0 ? isi.slice(0, bagi).trim() : String(msg.pushName || '').trim();
+                const pesan = (bagi >= 0 ? isi.slice(bagi + 1) : isi).trim();
+                if (!pesan) { await balas(bantuan); return; }
+                if (!nama) nama = 'kamu';
+                if ([...nama].length > IGN.NAMA_MAKS) { await balas(`❌ Namanya kepanjangan, maksimal ${IGN.NAMA_MAKS} huruf.`); return; }
+                if ([...pesan].length > IGN.PESAN_MAKS) { await balas(`❌ Pesannya kepanjangan (${[...pesan].length} huruf), maksimal ${IGN.PESAN_MAKS}.`); return; }
+                const cdIg = cooldown(senderNum, 'ignotes', CD.ignotes);
+                if (cdIg) { await balas(tunggu(cdIg)); return; }
+
+                let foto = null;
+                const out = tmp('jpg');
+                try {
+                    let buf = await getImageBuffer();
+                    if (!buf) {
+                        for (const j of [rawSenderJid, msg.key.participantAlt].filter(Boolean)) {
+                            try {
+                                const url = await sock.profilePictureUrl(j, 'image');
+                                if (url) { buf = (await axios.get(url, { responseType: 'arraybuffer', timeout: 20000 })).data; break; }
+                            } catch { /* diprivat / gak pasang foto → coba berikutnya */ }
+                        }
+                    }
+                    if (buf) { foto = tmp('jpg'); fs.writeFileSync(foto, buf); }
+                    await bikinIgNotes({ foto, nama, pesan, detik: 1 + Math.floor(Math.random() * 59), out });
+                    await kirimGambar(out, `📝 *IG Notes* · ${nama}`);
+                } catch (e) { clean(out); await balas(gagal(e, 'bikin gambar notes')); }
+                finally { clean(foto); }
+                return;
+            }
 
             // .togif — video → GIF animasi
             if (lower === '.togif' || capLow === '.togif') {
