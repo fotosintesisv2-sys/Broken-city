@@ -6560,16 +6560,17 @@ async function startBot() {
                 const ctxInfo  = mc.extendedTextMessage?.contextInfo;
                 const cachedVV = vvCache.get(ctxInfo?.stanzaId);
 
-                // Pesan .vv dikirim bareng animasi (GIF WA: muter sendiri, tanpa suara),
-                // sama kayak bantuan .chess. File gak ada / gagal kirim → teks doang.
+                // Pesan .vv diawali sticker gerak (assets/media/vv.webp). Sticker, bukan
+                // GIF: WA selalu melebarkan video/GIF selebar gelembung chat, sticker
+                // tampil kecil. Teksnya jadi pesan sendiri. Sticker gagal → teks doang.
                 const kirimAnimasiVV = async (teks) => {
                     try {
-                        const vid = fs.readFileSync(path.join(__dirname, 'assets', 'media', 'vv.mp4'));
-                        logBot(await sock.sendMessage(jidChat, { video: vid, gifPlayback: true, caption: teks }, { quoted: msg }));
+                        const st = fs.readFileSync(path.join(__dirname, 'assets', 'media', 'vv.webp'));
+                        logBot(await sock.sendMessage(jidChat, { sticker: st }, { quoted: msg }));
                     } catch (e) {
-                        console.warn('[vv] animasi gagal, kirim teks:', e.message);
-                        await balas(teks).catch(() => {});
+                        console.warn('[vv] sticker animasi gagal:', e.message);
                     }
+                    await balas(teks).catch(() => {});
                 };
 
                 if (!cachedVV && (!qVO || (!isQVOImage && !isQVOVideo))) {
