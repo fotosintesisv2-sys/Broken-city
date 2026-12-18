@@ -6560,8 +6560,20 @@ async function startBot() {
                 const ctxInfo  = mc.extendedTextMessage?.contextInfo;
                 const cachedVV = vvCache.get(ctxInfo?.stanzaId);
 
+                // Pesan .vv dikirim bareng animasi (GIF WA: muter sendiri, tanpa suara),
+                // sama kayak bantuan .chess. File gak ada / gagal kirim → teks doang.
+                const kirimAnimasiVV = async (teks) => {
+                    try {
+                        const vid = fs.readFileSync(path.join(__dirname, 'assets', 'media', 'vv.mp4'));
+                        logBot(await sock.sendMessage(jidChat, { video: vid, gifPlayback: true, caption: teks }, { quoted: msg }));
+                    } catch (e) {
+                        console.warn('[vv] animasi gagal, kirim teks:', e.message);
+                        await balas(teks).catch(() => {});
+                    }
+                };
+
                 if (!cachedVV && (!qVO || (!isQVOImage && !isQVOVideo))) {
-                    await balas('📎 Reply foto/video sekali lihatnya, terus ketik .vv\n_Reply langsung ke pesannya, jangan yang udah di-forward._');
+                    await kirimAnimasiVV('📎 Reply foto/video sekali lihatnya, terus ketik .vv\n_Reply langsung ke pesannya, jangan yang udah di-forward._');
                     return;
                 }
                 // Gak ada di cache & salinan quote gak bawa kunci media -> gak mungkin didownload.
@@ -6575,7 +6587,9 @@ async function startBot() {
                     return;
                 }
 
-                await balas('👀 Bentar, aku intip dulu...');
+                // Animasi dikirim sambil download jalan (gak nambah waktu tunggu);
+                // hasilnya baru dikirim setelah animasinya nyampe biar urutannya bener.
+                const pesanIntip = kirimAnimasiVV('👀 Bentar, aku intip dulu...');
                 try {
                     const fakeKey = {
                         remoteJid: jidChat,
@@ -6592,6 +6606,7 @@ async function startBot() {
                     if (srcImg) {
                         const buf = await downloadBuffer(fakeMsg, srcMedia, 'image');
                         const p   = tmp('jpg'); fs.writeFileSync(p, buf);
+                        await pesanIntip;
                         const s   = await sock.sendMessage(jidChat,
                             { image: fs.readFileSync(p), caption: '👀 isi view-once-nya' },
                             { quoted: msg }
@@ -6600,6 +6615,7 @@ async function startBot() {
                     } else {
                         const buf = await downloadBuffer(fakeMsg, srcMedia, 'video');
                         const p   = tmp('mp4'); fs.writeFileSync(p, buf);
+                        await pesanIntip;
                         const s   = await sock.sendMessage(jidChat,
                             { video: fs.readFileSync(p), caption: '👀 isi view-once-nya' },
                             { quoted: msg }
@@ -6607,6 +6623,7 @@ async function startBot() {
                         logBot(s); clean(p);
                     }
                 } catch (e) {
+                    await pesanIntip;
                     await balas(gagal(e, 'buka view-once'));
                 }
                 return;
