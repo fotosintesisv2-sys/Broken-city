@@ -2843,6 +2843,7 @@ async function hukumAntiAudio(sock, { msg, gid, jid, num, altNum, alasan }) {
 const AA_TINJAU_MS    = 24 * 3600 * 1000;   // penilaian yang gak dijawab sehari dianggap batal
 const AA_TINJAU_PESAN = 20;                  // maks pesan grup yang dicatat per stiker
 const AA_DMIDX_MAKS   = 1500;
+const AA_INGAT_MS     = 60 * 1000;           // stiker yang belum dinilai dikirim lagi → admin diingetin, paling sering 1x/menit
 
 /** Penilaian yang masih nunggu buat stiker ini (yang kedaluwarsa dibuang). */
 function tinjauanAktif(sidik) {
@@ -2854,18 +2855,26 @@ function tinjauanAktif(sidik) {
 /**
  * Stiker bersuara yang belum pernah dinilai → kirim ke chat pribadi admin grup
  * (+ owner): stikernya, suaranya, dan kartu cara jawab. Kalau stiker yang sama
- * lagi nunggu dinilai, pesannya cuma dicatat (biar ikut kehapus kalau diblokir).
+ * lagi nunggu dinilai, pesannya dicatat (biar ikut kehapus kalau diblokir) dan
+ * admin diingetin lagi (stiker + kartu), paling sering 1x/menit per stiker.
+ * audioBuf/ukur kosong = suaranya gak bisa diambil bot (tetap dikirim ke admin).
  */
 async function kirimTinjauan(sock, { gid, sidik, as, msg, jid, num, alt, audioBuf, ukur }) {
     const occ = { key: { remoteJid: msg.key.remoteJid, id: msg.key.id, participant: msg.key.participant, fromMe: false }, jid, num, alt };
+    // Dicatat dulu (tanpa await di antaranya) biar stiker sama yang dateng barengan gak dobel dikirim.
     const ada = tinjauanAktif(sidik);
     if (ada) {
-        if (ada.pesan.length < AA_TINJAU_PESAN) { ada.pesan.push(occ); simpanAntiAudio(); }
-        return;
+        if (ada.pesan.length < AA_TINJAU_PESAN) ada.pesan.push(occ);
+        ada.n = (ada.n || 1) + 1;
+        const ingetin = Date.now() - (ada.ingat || ada.t) >= AA_INGAT_MS;
+        if (ingetin) ada.ingat = Date.now();
+        simpanAntiAudio();
+        if (!ingetin) { console.log(`[antiaudio] stiker yang lagi dinilai dikirim lagi sama ${fmtJidNum(jid)} (${ada.n}x), dicatat`); return; }
+        ukur = ukur || ada.ukur;
+    } else {
+        antiAudio.tinjau[sidik] = { gid, t: Date.now(), pesan: [occ], ukur, n: 1 };
+        simpanAntiAudio();
     }
-    // Dicatat dulu (tanpa await di antaranya) biar stiker sama yang dateng barengan gak dobel dikirim.
-    antiAudio.tinjau[sidik] = { gid, t: Date.now(), pesan: [occ], ukur };
-    simpanAntiAudio();
 
     let meta = null;
     try { meta = await getGroupMeta(sock, gid); } catch {}
@@ -2883,10 +2892,12 @@ async function kirimTinjauan(sock, { gid, sidik, as, msg, jid, num, alt, audioBu
     let stikerBuf = null;
     try { stikerBuf = await downloadBuffer({ message: { stickerMessage: as.sticker }, key: msg.key }, as.sticker, 'sticker'); }
     catch (e) { console.warn('[antiaudio] gagal ambil gambar stiker:', e?.message); }
-    const kartuNilai = kartu('🔎 STIKER BERSUARA BARU', [
+    const kartuNilai = kartu(ada ? '📢 STIKER BELUM DINILAI' : '🔎 STIKER BERSUARA BARU', [
         `👥 Grup  ${meta?.subject || gid}`,
         `👤 Pengirim  @${jidUser(jid)}`,
+        ada ? `🔁 Udah dikirim ${ada.n}x, belum ada admin yang jawab` : null,
         ukur ? `🔊 Suara  ${ukur.mean} dB · >3 kHz ${ukur.hf} dB` : null,
+        !ada && !audioBuf ? '🔇 Suaranya gak bisa diambil bot, dengerin langsung di grup' : null,
         '',
         'Reply stiker / suara / pesan ini:',
         '`.s`  blokir (dihapus + pengirimnya di-mute)',
@@ -2905,7 +2916,7 @@ async function kirimTinjauan(sock, { gid, sidik, as, msg, jid, num, alt, audioBu
     const keys = Object.keys(antiAudio.dmIdx);
     for (const k of keys.slice(0, Math.max(0, keys.length - AA_DMIDX_MAKS))) delete antiAudio.dmIdx[k];
     simpanAntiAudio();
-    console.log(`[antiaudio] stiker baru dari ${fmtJidNum(jid)} dikirim ke ${tujuan.size} admin buat dinilai`);
+    console.log(`[antiaudio] ${ada ? `stiker belum dinilai (${ada.n}x) diingetin lagi` : 'stiker baru'} dari ${fmtJidNum(jid)} → ${tujuan.size} admin`);
 }
 
 /** Jawaban admin. blokir: semua pesan yang dicatat dihapus + pengirimnya ditindak. Return jumlah pengirim. */
@@ -2928,6 +2939,26 @@ async function putusTinjauan(sock, { sidik, blokir, oleh }) {
     }
     return perOrang.size;
 }
+
+/**
+ * Boleh ngeblokir / ngelepas stiker? Owner selalu boleh. Ada gid: harus (masih)
+ * admin grup itu. Tanpa gid (daftar blokir/biarin berlaku di semua grup): admin
+ * di salah satu grup yang anti ranjaunya nyala.
+ */
+async function bolehNilaiStiker(sock, { isOwner, ids, gid }) {
+    if (isOwner) return true;
+    for (const g of gid ? [gid] : Object.keys(antiAudio.grup)) {
+        try {
+            if ((await getGroupMeta(sock, g)).participants.some(p => p.admin && idPeserta(p).some(i => ids.includes(i)))) return true;
+        } catch { /* grupnya gak bisa dibaca, lanjut */ }
+    }
+    return false;
+}
+
+// Stiker bersuara terakhir yang dikirim orang ke chat pribadi bot → buat
+// ".s"/".b" yang diketik habis itu tanpa nge-reply. nomor → { sidik, t }
+const _aaStikerDM = new Map();
+const AA_STIKER_DM_MS = 10 * 60 * 1000;
 
 async function botAdminDi(sock, gid) {
     try {
@@ -6386,7 +6417,13 @@ async function startBot() {
                                 alt: msg.key.participantAlt ? normNum(msg.key.participantAlt) : '', audioBuf: abuf, ukur: { mean: u.mean, hf: u.hf } });
                         }
                     } catch (e) {
+                        // Suaranya gak bisa diambil (mis. media stiker lama udah kedaluwarsa
+                        // di server WA) → tetap minta admin nilai, biar gak lolos diam-diam.
                         console.warn('[antiaudio] gagal ngecek audio stiker:', e?.message);
+                        if (sidik && !tinjauanAktif(sidik)) {
+                            await kirimTinjauan(sock, { gid: jidChat, sidik, as: aaStiker, msg, jid: rawSenderJid, num: senderNum,
+                                alt: msg.key.participantAlt ? normNum(msg.key.participantAlt) : '' }).catch(e2 => console.warn('[antiaudio] gagal kirim penilaian:', e2?.message));
+                        }
                     } finally { clean(f); }
                 }
                 if (alasan) {
@@ -6396,36 +6433,58 @@ async function startBot() {
                 }
             }
 
-            // ── ANTI RANJAU: admin nilai stiker di chat pribadi (reply .s / .b) ──
+            // ── ANTI RANJAU: admin blokir / lepas stiker di chat pribadi (.s / .b) ──
             // Sebelum GROUP_ONLY guard (admin biasa juga harus bisa jawab di DM).
-            // .s di sini cuma berarti blokir kalau nge-reply pesan penilaian dari bot;
-            // selain itu .s tetap perintah sticker biasa.
-            const aaRepId = !isGroup ? mc.extendedTextMessage?.contextInfo?.stanzaId : null;
-            const aaSidik = aaRepId ? antiAudio.dmIdx[aaRepId] : null;
-            if (aaSidik && (lower === '.s' || lower === '.b')) {
+            // Stikernya diambil dari: reply pesan penilaian dari bot, reply stiker
+            // bersuaranya langsung, atau stiker bersuara yang barusan (≤10 menit)
+            // dikirim orang ini ke bot. Selain itu .s tetap perintah sticker biasa.
+            if (!isGroup) {
                 const kirimDM = (t) => sock.sendMessage(jidChat, { text: t }, { quoted: msg }).catch(() => {});
-                const t = tinjauanAktif(aaSidik);
-                if (!t) {
-                    await kirimDM(antiAudio.blok[aaSidik] ? 'ℹ️ Stiker ini udah diblokir.'
-                        : antiAudio.izin[aaSidik] ? 'ℹ️ Stiker ini udah dibiarin.'
-                        : 'ℹ️ Penilaian stiker ini udah kedaluwarsa (lebih dari 24 jam).');
-                    return;
-                }
-                // Yang jawab harus (masih) admin grup asal stikernya, atau owner.
                 const idku = [senderNum, msg.key.remoteJidAlt ? normNum(msg.key.remoteJidAlt) : ''].filter(Boolean);
-                let boleh = isOwner;
-                if (!boleh) {
-                    try { boleh = (await getGroupMeta(sock, t.gid)).participants.some(p => p.admin && idPeserta(p).some(i => idku.includes(i))); }
-                    catch {}
+                const stDM = audioStikerDari(mc);
+                const sidikDM = stDM ? sidikAudioStiker(stDM) : null;
+                if (sidikDM) {
+                    // Cuma yang berhak nilai yang dikasih tau statusnya; orang lain dibiarin kayak biasa.
+                    if (await bolehNilaiStiker(sock, { isOwner, ids: idku })) {
+                        _aaStikerDM.set(senderNum, { sidik: sidikDM, t: Date.now() });
+                        if (_aaStikerDM.size > 200) _aaStikerDM.delete(_aaStikerDM.keys().next().value);
+                        const st = antiAudio.blok[sidikDM] ? '🚫 diblokir' : antiAudio.izin[sidikDM] ? '✅ dibiarin'
+                            : tinjauanAktif(sidikDM) ? '⏳ lagi nunggu dinilai' : '⚪ belum pernah dinilai';
+                        await kirimDM(`💣 Stiker ini: *${st}*\n> reply stikernya (atau langsung ketik) .s = blokir, .b = biarin / lepas blokir`);
+                        return;
+                    }
+                } else if (lower === '.s' || lower === '.b') {
+                    const ci = mc.extendedTextMessage?.contextInfo;
+                    let sidik = null;
+                    if (ci?.stanzaId) {
+                        sidik = antiAudio.dmIdx[ci.stanzaId] ||
+                            sidikAudioStiker(audioStikerDari(rawMsgCache.get(ci.stanzaId)?.message) || audioStikerDari(ci.quotedMessage));
+                    } else if (!isImage && !isVideo) {
+                        const ingat = _aaStikerDM.get(senderNum);
+                        if (ingat && Date.now() - ingat.t <= AA_STIKER_DM_MS) sidik = ingat.sidik;
+                    }
+                    if (sidik) {
+                        const t = tinjauanAktif(sidik);
+                        if (!(await bolehNilaiStiker(sock, { isOwner, ids: idku, gid: t?.gid }))) {
+                            await kirimDM(t ? '🙅 Kamu bukan admin di grup asal stiker ini.' : '🙅 Cuma admin grup yang anti ranjaunya nyala yang bisa ngatur stiker.');
+                            return;
+                        }
+                        _aaStikerDM.delete(senderNum);
+                        const blokir = lower === '.s';
+                        if (!t && (blokir ? antiAudio.blok[sidik] : antiAudio.izin[sidik])) {
+                            await kirimDM(blokir ? 'ℹ️ Stiker ini udah diblokir.' : 'ℹ️ Stiker ini udah dibiarin.');
+                            return;
+                        }
+                        const lepas = !blokir && !!antiAudio.blok[sidik];
+                        const n = await putusTinjauan(sock, { sidik, blokir, oleh: senderNum });
+                        console.log(`[antiaudio] ${fmtJidNum(rawSenderJid)} ${blokir ? 'BLOKIR' : lepas ? 'LEPAS blokir' : 'biarin'} stiker (${n} pengirim ditindak)`);
+                        await kirimDM(blokir
+                            ? `🚫 Stiker diblokir.${n ? ` ${n} pengirim di grup udah ditindak (stiker dihapus + di-mute).` : ''}\n> ke depannya siapa pun yang ngirim stiker ini langsung kena`
+                            : lepas ? '✅ Blokirnya dicabut. Stiker ini sekarang dibiarin di semua grup.\n> yang udah kena mute gak otomatis dilepas, pakai .unmute kalau perlu'
+                            : '✅ Oke, stiker ini dibiarin. Gak bakal ditanyain lagi.');
+                        return;
+                    }
                 }
-                if (!boleh) { await kirimDM('🙅 Kamu bukan admin di grup asal stiker ini.'); return; }
-                const blokir = lower === '.s';
-                const n = await putusTinjauan(sock, { sidik: aaSidik, blokir, oleh: senderNum });
-                console.log(`[antiaudio] ${fmtJidNum(rawSenderJid)} ${blokir ? 'BLOKIR' : 'biarin'} stiker (${n} pengirim ditindak)`);
-                await kirimDM(blokir
-                    ? `🚫 Stiker diblokir.${n ? ` ${n} pengirim di grup udah ditindak (stiker dihapus + di-mute).` : ''}\n> ke depannya siapa pun yang ngirim stiker ini langsung kena`
-                    : '✅ Oke, stiker ini dibiarin. Gak bakal ditanyain lagi.');
-                return;
             }
 
             if (!chatHistory[jidChat]) chatHistory[jidChat] = [];
@@ -9584,6 +9643,8 @@ async function startBot() {
                         '`.antiranjau tandai`  (reply stikernya) stiker itu selalu dihapus',
                         '`.antiranjau lepas`  (reply stikernya) cabut tanda blokir/biarin, nanti dinilai ulang',
                         '`.antiranjau cek`  (reply stikernya) liat hasil ukur suaranya',
+                        '',
+                        'Di chat pribadi bot: kirim / reply stiker bersuaranya, terus `.s` blokir atau `.b` biarin (sekalian lepas blokir)',
                     ], `yang kena: stikernya dihapus, pengirim di-mute ${lamaMute(AA_MUTE_AWAL)}, ngulang = ${lamaMute(AA_MUTE_LANJUT)}. Admin & owner juga kena. Bot harus admin.`));
                     return;
                 }
