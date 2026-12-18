@@ -30,7 +30,7 @@ const yts       = require('yt-search');
 const axios     = require('axios');
 const fs        = require('fs');
 const path      = require('path');
-const { exec }  = require('child_process');
+const { exec, execFile: _execFile }  = require('child_process');
 const os        = require('os');
 const FormData  = require('form-data');
 
@@ -5670,6 +5670,9 @@ function simpanRstik() {
     } catch (e) { console.warn('[rstik] gagal simpan:', e.message); }
 }
 const _rstikUpload = new Map();   // nama → { sm: stickerMessage hasil upload, t }
+// ffmpeg tanpa shell (execFileAsync yang lain ada di dalam NativeFlow, gak kejangkau dari sini).
+const execFileP = (bin, args, opt = {}) => new Promise((res, rej) =>
+    _execFile(bin, args, { maxBuffer: 1e7, ...opt }, (e, out, err) => e ? rej(new Error(String(err || e.message).slice(-500))) : res(out)));
 async function rstikPesan(sock, nama) {
     const c = _rstikUpload.get(nama);
     if (c && Date.now() - c.t < RSTIK_UPLOAD_MS) return c.sm;
@@ -5687,7 +5690,7 @@ async function rstikThumb(nama) {
     const png = path.join(RSTIK_DIR, `${nama}.png`);
     if (fs.existsSync(png)) return png;
     const webp = path.join(RSTIK_DIR, `${nama}.webp`);
-    try { await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', webp, '-frames:v', '1', png]); }
+    try { await execFileP('ffmpeg', ['-v', 'error', '-y', '-i', webp, '-frames:v', '1', png]); }
     catch { clean(png); await magickRun(`"${webp}[0]" "${png}"`); }
     if (!fs.existsSync(png)) throw new Error('gambar stikernya gak bisa diambil');
     return png;
@@ -5733,7 +5736,7 @@ async function rstikGaleri() {
         f.push(`[b${i}][t${i}]overlay=x=${x}+(${SEL}-w)/2:y=${y + 12}+(${GBR}-h)/2[b${i + 1}]`);
     });
     args.push('-filter_complex', f.join(';'), '-map', `[b${isi.length}]`, '-frames:v', '1', out);
-    await execFileAsync('ffmpeg', args, { maxBuffer: 1e7 });
+    await execFileP('ffmpeg', args);
     _rstikGaleriKunci = kunci;
     return { out, gagal };
 }
