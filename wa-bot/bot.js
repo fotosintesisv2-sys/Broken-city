@@ -19,6 +19,7 @@ const {
     prepareWAMessageMedia,          // upload gambar kartu carousel
     isJidBroadcast,                 // shouldIgnoreJid: skip status@broadcast & broadcast list
     proto,                          // enum MediaKeyDomain buat .sv
+    normalizeMessageContent,        // buka bungkus pesan (album, ephemeral, dll.) — .storyedit
 } = require('baileys');
 const { sendButtons } = require('malvin-btns'); // tombol interaktif — core 'baileys' gak support ini native
 const { Boom }  = require('@hapi/boom');
@@ -1255,6 +1256,7 @@ function normNum(jidOrNum) {
 // Pesan normal gak pernah nyentuh batas di bawah ini (batas teks WA sendiri
 // 65.536 karakter; grup maksimal 1.024 anggota).
 const { deteksiBug } = require('./antibug');   // aturan sama dipakai penjaga.js
+const StoryEdit = require('./storyedit');      // .storyedit — render video story pakai ffmpeg
 
 // Laporan ke owner dibatasi: 1x per pengirim per 10 menit.
 const _bugLapor = new Map();
@@ -5409,7 +5411,48 @@ const CD = {
     gen:         30,  // .gen — tiap gambar makan kuota Model Studio
     agi:          5,
     agif:        60,  // .agif — tiap gambar ±1 menit GPU laptop
+    storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
 };
+
+// ============================================================
+//  STORY EDIT (.storyedit) — antrian render
+// ============================================================
+// Render video makan CPU HP lumayan, jadi dikerjain satu-satu. Lebih dari
+// STORY_ANTRI_MAKS yang nunggu → ditolak dulu biar HP gak kewalahan.
+const STORY_ANTRI_MAKS = 3;
+const STORY_FOTO_MAKS  = 6;
+const STORY_VIDEO_MAKS = 60 * 1024 * 1024;
+let _storyRantai = Promise.resolve();
+let _storyNunggu = 0;
+function antriStory(kerja) {
+    _storyNunggu++;
+    const jalan = _storyRantai.then(kerja).finally(() => { _storyNunggu--; });
+    _storyRantai = jalan.catch(() => {});
+    return jalan;
+}
+const STORY_BANTUAN = [
+    '🎬 *Story Edit* — bikin video story 9:16 dari foto/video kamu',
+    '',
+    '*Cara pakai* (pilih salah satu):',
+    '• Kirim foto/video (atau album) pakai caption `.storyedit ...`',
+    '• Reply foto, video, atau album, terus ketik `.storyedit ...`',
+    '',
+    '*Format:*',
+    '`.storyedit <judul> | <tag1>, <tag2>, <tag3>`',
+    'Baris tambahan (opsional):',
+    '`by: <nama>` · `search: <teks kolom cari>`',
+    '`audio: <judul lagu>` · `mulai: 0:45` (lagu mulai dari detik ke-)',
+    '`durasi: 3-15` (detik) · `atas: The` (tulisan kecil di atas judul, `-` buat ngilangin)',
+    '',
+    '*Contoh:*',
+    '.storyedit the waterfall vibes | Healing, Nature, Escape',
+    'by: Akane',
+    'audio: Message In A Bottle Taylor Swift',
+    'durasi: 8',
+    '',
+    `> maks ${STORY_FOTO_MAKS} foto + 1 video. Tanpa audio: pakai suara asli videonya.`,
+    '> audio: judul lagunya dicari di YouTube.',
+].join('\n');
 
 // ============================================================
 //  MENU TEKS
@@ -5470,6 +5513,7 @@ const MENU_SECTIONS = [
         ['.ss <link>',       'Screenshot website'],
     ]},
     { key: 'vid', alias: ['video'], icon: '✂️', title: 'Edit Video', blurb: 'MP3, GIF, volume, filter', items: [
+        ['.storyedit <judul>', 'Video story 9:16 dari foto/video/album (ketik .storyedit buat format lengkap)'],
         ['.mp3',             'Ambil suara video jadi MP3 (video biasa atau file video)'],
         ['.gif',             'Video jadi GIF'],
         ['.togif',           'Video jadi GIF (10 detik, ringan)'],
@@ -6703,6 +6747,112 @@ async function startBot() {
             if (lower === '.rt') {
                 const u = process.uptime();
                 await balas(`⏱ Aku udah melek *${Math.floor(u/3600)} jam ${Math.floor((u%3600)/60)} menit ${Math.floor(u%60)} detik* nonstop`);
+                return;
+            }
+
+            // ==================== STORY EDIT ====================
+            // Sumber media: pesan ini sendiri (foto/video + caption), media yang
+            // di-reply, atau album yang di-reply. Anak album diambil dari
+            // rawChildIndex (dicatat rawMsgPut tiap pesan masuk) — WA ngirim album
+            // sebagai 1 pesan induk (albumMessage) + tiap foto/video sebagai pesan
+            // anak yang nempel lewat messageAssociation.
+            if (/^\.storyedit(\s|$)/.test(lower)) {
+                const parsed = StoryEdit.parseStoryEdit(text);
+                if (!parsed.ok) { await balas(parsed.err === 'judul' ? STORY_BANTUAN : `❌ ${parsed.err}`); return; }
+                const opsi = parsed.opsi;
+                if (!opsi.by) opsi.by = String(msg.pushName || '').replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, '').trim().slice(0, 24);
+
+                const isiMedia = (m) => {
+                    const c = normalizeMessageContent(m) || {};
+                    if (c.imageMessage) return { jenis: 'image', media: c.imageMessage, message: c };
+                    if (c.videoMessage) return { jenis: 'video', media: c.videoMessage, message: c };
+                    return null;
+                };
+                const anakAlbum = (indukId) => (rawChildIndex.get(indukId) || [])
+                    .filter((r, i, arr) => arr.findIndex(x => x.key.id === r.key.id) === i)
+                    .map(r => { const x = isiMedia(r.message); return x && { ...x, key: r.key }; })
+                    .filter(Boolean);
+                const ci = mc.extendedTextMessage?.contextInfo;
+                let daftar = [];
+                const diri = isiMedia(mc);
+                if (diri) {
+                    daftar.push({ ...diri, key: msg.key });
+                    // Caption-nya nempel di salah satu foto album → tunggu anak album lain nyampe.
+                    const assoc = normalizeMessageContent(mc)?.messageContextInfo?.messageAssociation || mc.messageContextInfo?.messageAssociation;
+                    const indukId = assoc?.parentMessageKey?.id;
+                    if (indukId) {
+                        const induk = normalizeMessageContent(rawMsgCache.get(indukId)?.message)?.albumMessage;
+                        const harap = induk ? (induk.expectedImageCount || 0) + (induk.expectedVideoCount || 0) : 0;
+                        for (let i = 0; i < 12 && anakAlbum(indukId).length < (harap || 99); i++) await sleep(400);
+                        daftar = anakAlbum(indukId);
+                        if (!daftar.some(d => d.key.id === msg.key.id)) daftar.unshift({ ...diri, key: msg.key });
+                    }
+                } else if (ci?.quotedMessage) {
+                    const qn = normalizeMessageContent(ci.quotedMessage) || {};
+                    if (qn.albumMessage) {
+                        daftar = anakAlbum(ci.stanzaId);
+                        if (!daftar.length) { await balas('🤷 Isi album itu gak kesimpen di bot (mungkin dikirim pas bot mati atau udah kelamaan). Kirim ulang albumnya terus reply lagi ya.'); return; }
+                    } else {
+                        const q = isiMedia(ci.quotedMessage);
+                        if (q) daftar.push({ ...q, key: msg.key });
+                    }
+                }
+                if (!daftar.length) { await balas(STORY_BANTUAN); return; }
+
+                const video = daftar.find(d => d.jenis === 'video') || null;
+                const foto  = daftar.filter(d => d.jenis === 'image').slice(0, STORY_FOTO_MAKS);
+                if (video && Number(video.media.fileLength || 0) > STORY_VIDEO_MAKS) {
+                    await balas(`❌ Videonya kegedean (${ukuranFile(Number(video.media.fileLength))}). Maksimal ${ukuranFile(STORY_VIDEO_MAKS)}.`);
+                    return;
+                }
+                if (_storyNunggu >= STORY_ANTRI_MAKS) { await balas('⏳ Antrian story edit lagi penuh, coba lagi semenit lagi ya.'); return; }
+                const cdSe = cooldown(senderNum, 'storyedit', CD.storyedit);
+                if (cdSe) { await balas(tunggu(cdSe)); return; }
+
+                // Masuk antrian dulu (sinkron) baru ngabarin, biar 2 command yang barengan
+                // gak sama-sama ngira antriannya kosong.
+                const diDepan = _storyNunggu;
+                const kerjaan = antriStory(async () => {
+                    const t0 = Date.now();
+                    const kerja = fs.mkdtempSync(path.join(CFG.DL_DIR, 'story_'));
+                    const out = tmp('mp4');
+                    let laguPath = null, catatan = '';
+                    try {
+                        const unduh = async (d, i) => {
+                            const buf = await downloadBuffer({ message: d.message, key: d.key }, d.media, d.jenis);
+                            const fp = path.join(kerja, `in${i}.${d.jenis === 'video' ? 'mp4' : 'jpg'}`);
+                            fs.writeFileSync(fp, buf);
+                            return fp;
+                        };
+                        const [videoPath, ...fotoPath] = await Promise.all([video ? unduh(video, 'v') : null, ...foto.map(unduh)]);
+                        if (opsi.audio) {
+                            try {
+                                const r = await downloadFirstWorkingMatch(opsi.audio);
+                                if (r) laguPath = r.audioPath;
+                                else catatan = `\n> lagu "${opsi.audio}" gak ketemu, pakai suara asli`;
+                            } catch (e) {
+                                console.warn('[storyedit] lagu gagal:', e.message);
+                                catatan = `\n> lagu "${opsi.audio}" gagal diunduh, pakai suara asli`;
+                            }
+                        }
+                        if (!laguPath) opsi.audio = '';   // lagu gagal → bar musik balik ke "suara asli"
+                        const hasil = await StoryEdit.renderStoryEdit({
+                            opsi, kerja, out, ukur: ukurTeks,
+                            gambar: fotoPath, video: videoPath,
+                            audio: laguPath ? { path: laguPath, mulai: opsi.mulai } : null,
+                        });
+                        console.log(`[storyedit] ${daftar.length} media · ${hasil.durasi} dtk video · ${((Date.now() - t0) / 1000).toFixed(1)} dtk render`);
+                        await kirimVideo(out, `🎬 *Story Edit* · ⏱ ${hasil.durasi} detik${catatan}\n> reply video ini + ketik .vs buat jadiin sticker gerak`);
+                    } catch (e) {
+                        await balas(gagal(e, 'bikin story edit'));
+                        clean(out);
+                    } finally {
+                        if (laguPath) clean(laguPath);
+                        fs.rmSync(kerja, { recursive: true, force: true });
+                    }
+                });
+                await balas(diDepan > 0 ? `⏳ Masuk antrian (${diDepan} di depan), nanti story edit-nya aku bikin...` : '🎬 Lagi bikin story edit-nya...');
+                await kerjaan;
                 return;
             }
 
