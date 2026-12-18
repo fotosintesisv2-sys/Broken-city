@@ -670,28 +670,31 @@ const KODE_CUACA = [
 let _cuacaCache = { t: 0, teks: '' };
 let _cuacaLok = null;
 let _cuacaJalan = null;
-/** Teks cuaca. Kalau udah ada (walau lewat 20 menit) langsung dipakai, ambil yang baru di belakang. */
-async function ambilCuaca() {
+/**
+ * Teks cuaca, gak pernah bikin .menu nunggu: yang udah ada langsung dipakai (walau
+ * lewat 20 menit), yang baru diambil di belakang. Belum pernah berhasil = '' (kartu
+ * tanpa baris cuaca). tunggu=true cuma buat pemanasan pas bot nyala.
+ */
+async function ambilCuaca(tunggu = false) {
     const kota = env('CUACA_KOTA');
     if (!kota) return '';
     if (Date.now() - _cuacaCache.t >= 20 * 60 * 1000 && !_cuacaJalan) {
         _cuacaJalan = segarinCuaca(kota).finally(() => { _cuacaJalan = null; });
     }
-    if (_cuacaCache.teks && _cuacaLok?.kota === kota) return _cuacaCache.teks;
-    if (_cuacaJalan) await _cuacaJalan;
-    return _cuacaCache.teks;
+    if (tunggu && _cuacaJalan) await _cuacaJalan;
+    return _cuacaLok?.kota === kota ? _cuacaCache.teks : '';
 }
 async function segarinCuaca(kota) {
     try {
         if (!_cuacaLok || _cuacaLok.kota !== kota) {
             const g = await axios.get('https://geocoding-api.open-meteo.com/v1/search',
-                { params: { name: kota, count: 1, language: 'id' }, timeout: 4000 });
+                { params: { name: kota, count: 1, language: 'id' }, timeout: 10000 });
             const r = g.data?.results?.[0];
             if (!r) throw new Error(`kota "${kota}" gak ketemu`);
             _cuacaLok = { kota, lat: r.latitude, lon: r.longitude, nama: r.name };
         }
         const w = await axios.get('https://api.open-meteo.com/v1/forecast',
-            { params: { latitude: _cuacaLok.lat, longitude: _cuacaLok.lon, current: 'temperature_2m,weather_code', timezone: 'auto' }, timeout: 4000 });
+            { params: { latitude: _cuacaLok.lat, longitude: _cuacaLok.lon, current: 'temperature_2m,weather_code', timezone: 'auto' }, timeout: 10000 });
         const c = w.data?.current;
         if (!c) throw new Error('data cuaca kosong');
         const k = KODE_CUACA.find(([kode]) => kode.includes(c.weather_code)) || [[], '🌡', 'Cuaca'];
