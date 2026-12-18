@@ -669,10 +669,19 @@ const KODE_CUACA = [
 ];
 let _cuacaCache = { t: 0, teks: '' };
 let _cuacaLok = null;
+let _cuacaJalan = null;
+/** Teks cuaca. Kalau udah ada (walau lewat 20 menit) langsung dipakai, ambil yang baru di belakang. */
 async function ambilCuaca() {
     const kota = env('CUACA_KOTA');
     if (!kota) return '';
-    if (Date.now() - _cuacaCache.t < 20 * 60 * 1000) return _cuacaCache.teks;
+    if (Date.now() - _cuacaCache.t >= 20 * 60 * 1000 && !_cuacaJalan) {
+        _cuacaJalan = segarinCuaca(kota).finally(() => { _cuacaJalan = null; });
+    }
+    if (_cuacaCache.teks && _cuacaLok?.kota === kota) return _cuacaCache.teks;
+    if (_cuacaJalan) await _cuacaJalan;
+    return _cuacaCache.teks;
+}
+async function segarinCuaca(kota) {
     try {
         if (!_cuacaLok || _cuacaLok.kota !== kota) {
             const g = await axios.get('https://geocoding-api.open-meteo.com/v1/search',
@@ -691,7 +700,6 @@ async function ambilCuaca() {
         console.warn('[menu] cuaca gagal:', e.message);
         _cuacaCache = { t: Date.now() - 15 * 60 * 1000, teks: _cuacaCache.teks }; // coba lagi 5 menit lagi
     }
-    return _cuacaCache.teks;
 }
 
 async function kirimKartuMenu(sock, jid, { pushName, isOwner, isAdmin, isGroup }) {
@@ -5046,10 +5054,7 @@ const menuMediaCache = new Map(); // path -> { media, ts }
  * meng-upload 3 gambar, dan itu berat kalau bot jalan di HP.
  * Kalau file tidak ada, dipakai gambar polos supaya menu tetap muncul.
  */
-async function menuCardMedia(sock, file, fallbackColor) {
-    const cached = menuMediaCache.get(file);
-    if (cached && Date.now() - cached.ts < MENU_MEDIA_TTL_MS) return cached.media;
-
+async function uploadMenuMedia(sock, file, fallbackColor) {
     let buffer;
     try {
         buffer = fs.readFileSync(file);
@@ -5057,10 +5062,30 @@ async function menuCardMedia(sock, file, fallbackColor) {
         console.warn('[menu] gambar kartu tidak ada:', file, '- pakai warna polos');
         buffer = await probeImage(fallbackColor);
     }
-
     const prepared = await prepareWAMessageMedia({ image: buffer }, { upload: sock.waUploadToServer });
-    menuMediaCache.set(file, { media: prepared.imageMessage, ts: Date.now() });
     return prepared.imageMessage;
+}
+// Setelah 20 menit, gambar di-upload ulang di belakang layar (yang lama masih dipakai
+// sampai yang baru jadi), jadi .menu cuma nunggu upload kalau 30 menit gak dipakai.
+const MENU_MEDIA_SEGAR_MS = 20 * 60 * 1000;
+function menuCardMedia(sock, file, fallbackColor) {
+    const now = Date.now();
+    const c = menuMediaCache.get(file);
+    if (c && now - c.ts < MENU_MEDIA_TTL_MS) {
+        if (now - c.ts > MENU_MEDIA_SEGAR_MS && !c.segerin) {
+            c.segerin = true;
+            uploadMenuMedia(sock, file, fallbackColor)
+                .then(m => { menuMediaCache.set(file, { media: Promise.resolve(m), ts: Date.now() }); })
+                .catch(e => { c.segerin = false; console.warn('[menu] upload ulang gambar gagal:', e.message); });
+        }
+        return c.media;
+    }
+    // Belum ada / kedaluwarsa: upload sekarang. Promise-nya langsung disimpen biar
+    // .menu yang barengan gak upload gambar yang sama dua kali.
+    const entry = { media: uploadMenuMedia(sock, file, fallbackColor), ts: now };
+    menuMediaCache.set(file, entry);
+    entry.media.catch(() => { if (menuMediaCache.get(file) === entry) menuMediaCache.delete(file); });
+    return entry.media;
 }
 
 /** Buang cache gambar — dipanggil kalau pengiriman gagal (URL media kadaluarsa). */
@@ -5117,11 +5142,15 @@ const MENU_CARDS = [
 ];
 
 async function buildMenuCards(sock) {
-    const cards = [];
-    for (const c of MENU_CARDS) {
+    // gambar 4 kartu di-upload barengan, bukan satu-satu
+    const gambarKartu = await Promise.all(MENU_CARDS.map(c => {
         const fileMenu = MENU_IMAGE_DIR + '/' + c.file;
         const gambar = !fs.existsSync(fileMenu) && c.cadangan && fs.existsSync(c.cadangan) ? c.cadangan : fileMenu;
-        const imageMessage = await menuCardMedia(sock, gambar, c.color);
+        return menuCardMedia(sock, gambar, c.color);
+    }));
+    const cards = [];
+    for (const [i, c] of MENU_CARDS.entries()) {
+        const imageMessage = gambarKartu[i];
         cards.push({
             header: { title: c.title, hasMediaAttachment: true, imageMessage },
             body: { text: c.body },
@@ -5245,6 +5274,8 @@ return {
     registerPlay,
     sendMenuCarousel,
     clearMenuMediaCache,
+    /** Upload gambar carousel duluan (pas bot nyala / barengan kirim kartu info). */
+    siapinMenu: (sock) => buildMenuCards(sock).then(() => {}),
 };
 })();
 
@@ -5878,6 +5909,9 @@ async function startBot() {
             startWatchdog();
             startCacheClearSchedule();
             mulaiPantauCatur(sock);
+            // .menu pertama gak perlu nunggu upload gambar & ambil cuaca
+            NativeFlow.siapinMenu(sock).catch(e => console.warn('[menu] siapin gambar gagal:', e.message));
+            ambilCuaca().catch(() => {});
             autoUpdateYtdlp(); // background update, gak ngeblokir
         }
     });
@@ -6561,13 +6595,18 @@ async function startBot() {
 
                 if (!sub) {
                     // Kartu info HTML dulu (WA Android); gagal pun menu tetap jalan.
+                    // Gambar carousel di-upload barengan kartu dikirim, biar gak nunggu gantian.
+                    const t0 = Date.now();
+                    NativeFlow.siapinMenu(sock).catch(() => {});   // gagal → sendMenuCarousel nyoba sendiri
                     let kartuMenuOk = false;
                     try { await kirimKartuMenu(sock, jidChat, { pushName, isOwner, isAdmin, isGroup }); kartuMenuOk = true; }
                     catch (e) { console.warn('[menu] kartu info gagal:', e.message); }
+                    const t1 = Date.now();
                     try {
                         await NativeFlow.sendMenuCarousel(sock, jidChat, msg, kartuMenuOk
                             ? '📂 Pilih kategori, geser kartunya terus pencet\n> atau ketik `.menu <kategori>`'
                             : menuHeader(pushName) + '\n\n👉 Geser kartunya, terus pencet kategorinya');
+                        console.log(`[menu] kartu info ${t1 - t0} ms · carousel ${Date.now() - t1} ms`);
                         return;
                     } catch (e) {
                         console.warn('[menu] carousel gagal total, turun ke menu teks:', e.message);
