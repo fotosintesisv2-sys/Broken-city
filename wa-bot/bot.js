@@ -5917,6 +5917,14 @@ function rawMsgPut(msg) {
     if (parentId || m.associatedChildMessage) {
         console.log(`[ASSOC] pesan ${msg.key.id} → induk ${parentId || '-'} | tipe ${assoc?.associationType ?? '-'} | isi: ${Object.keys(m).join(', ')}`);
     }
+    // Sementara, buat nyari format reaksi stiker WA: catat lengkap reaksi, kaitan
+    // pesan selain album, dan pesan yang isinya gak kebaca (field baru yang belum
+    // dikenal skema Baileys). Cari di log: [RAWLOG]
+    const jenis = Object.keys(m).filter(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage');
+    if (jenis.some(k => /reaction|annotation/i.test(k)) || (assoc && assoc.associationType !== 1) || !jenis.length) {
+        const sa = stanzaAttrCache.get(msg.key.id);
+        console.log(`[RAWLOG] ${msg.key.id} dari ${msg.key.participant || msg.key.remoteJid} | stanza ${sa ? `${sa.type}/${sa.mediatype}` : '-'} | isi: ${Object.keys(m).join(', ') || '(kosong)'}\n${dumpMsgJson(m).slice(0, 4000)}`);
+    }
     if (parentId) {
         if (!rawChildIndex.has(parentId)) rawChildIndex.set(parentId, []);
         rawChildIndex.get(parentId).push(msg);
