@@ -593,6 +593,8 @@ const RICH_BOT_JID   = env('RICH_BOT_JID') || '867051314767696@bot';   // nilai 
 async function kirimGameHtml(sock, jid, html, judul, trustedSources = [], opsi = {}) {
     if (!sock.user?.id) throw new Error('bot belum login');
     const { url, embedded = false, layar = 'Game' } = opsi;
+    // __NOMOR_BOT__ di HTML diganti nomor bot (dipakai kartu tes buat link wa.me ke chat bot).
+    html = html.replace(/__NOMOR_BOT__/g, String(sock.user.id).split('@')[0].split(':')[0].replace(/\D/g, ''));
     const responseId = `game-${Date.now()}-${randomBytes(4).toString('hex')}`;
     const bagianHtml = {
         ...(url || embedded ? { __typename: 'GenAIUnifiedResponseSection' } : {}),

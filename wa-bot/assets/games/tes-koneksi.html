@@ -13,6 +13,9 @@ p{font-size:12px;color:#9d93b8;margin:0 0 12px}
 .r b{min-width:22px}
 .r small{display:block;color:#9d93b8;font-size:11px;word-break:break-all}
 #hasil{margin-top:12px;padding:12px;border-radius:12px;background:#241f33;font-size:14px;font-weight:700;text-align:center}
+pre{white-space:pre-wrap;word-break:break-all;font-size:10.5px;line-height:1.35;color:#cfc6e6;background:#1d1a29;border-radius:10px;padding:8px 10px;margin:6px 0 0}
+h2{font-size:14px;margin:14px 0 4px;color:#ffd36e}
+a.tb{display:block;text-align:center;text-decoration:none;margin-top:10px;border-radius:12px;padding:11px 0;font-size:14px;font-weight:800;color:#fff;background:#2e6b3f}
 button{width:100%;margin-top:10px;border:0;border-radius:12px;padding:11px 0;font-size:14px;font-weight:800;color:#fff;background:#3a3352}
 </style>
 </head>
@@ -22,6 +25,13 @@ button{width:100%;margin-top:10px;border:0;border-radius:12px;padding:11px 0;fon
   <p>Ngecek kartu game di WA bisa nyambung ke internet atau gak. Screenshot hasilnya, kirim ke yang bikin bot.</p>
   <div id="list"></div>
   <div id="hasil">⏳ Lagi ngetes...</div>
+  <h2>Aturan keamanan kartu (CSP)</h2>
+  <pre id="csp">⏳ nunggu hasil tes...</pre>
+  <h2>Objek khusus dari WhatsApp</h2>
+  <pre id="objek">⏳</pre>
+  <h2>Tes buka link</h2>
+  <p>Pencet tombol hijau. Kalau WA langsung buka chat bot dengan teks udah keisi, berarti kartu bisa ngirim pesan lewat WA (gak usah dikirim teksnya).</p>
+  <a class="tb" id="tautan" href="#" target="_blank" rel="noopener">💬 Tes buka chat bot</a>
   <button id="ulang">Tes ulang</button>
 </div>
 <script>
@@ -29,8 +39,33 @@ button{width:100%;margin-top:10px;border:0;border-radius:12px;padding:11px 0;fon
 'use strict';
 var RELAY='https://ntfy.sh/';
 var list=document.getElementById('list'),hasil=document.getElementById('hasil');
-var csp=[];
-document.addEventListener('securitypolicyviolation',function(e){csp.push(e.violatedDirective+' → '+e.blockedURI)});
+var csp=[],aturan='';
+document.addEventListener('securitypolicyviolation',function(e){csp.push(e.violatedDirective+' → '+e.blockedURI);if(!aturan&&e.originalPolicy)aturan=e.originalPolicy});
+var NOMOR='__NOMOR_BOT__';
+var tautan=document.getElementById('tautan');
+if(/^\d{6,}$/.test(NOMOR))tautan.href='https://wa.me/'+NOMOR+'?text='+encodeURIComponent('tes link dari kartu');
+else tautan.href='https://wa.me/?text='+encodeURIComponent('tes link dari kartu');
+// Properti window yang gak ada di halaman kosong biasa = titipan WhatsApp (jembatan Android dll).
+function objekKhusus(){
+  var dasar=null,hasil=[];
+  try{var f=document.createElement('iframe');f.style.display='none';document.body.appendChild(f);dasar=Object.getOwnPropertyNames(f.contentWindow);f.parentNode.removeChild(f)}catch(e){}
+  var semua=Object.getOwnPropertyNames(window);
+  // Jembatan Android ikut disuntik ke iframe juga, jadi selain beda-dari-iframe, saring juga pakai nama.
+  var beda=semua.filter(function(k){return (dasar&&dasar.indexOf(k)<0)||/bridge|android|whatsapp|native/i.test(k)||/^(wa|fb|meta)[A-Z_]/.test(k)});
+  beda.forEach(function(k){
+    var v,isi='';
+    try{v=window[k]}catch(e){hasil.push(k+' (gak bisa dibaca)');return}
+    if(v&&(typeof v==='object'||typeof v==='function')){
+      var kunci={};
+      try{for(var x in v)kunci[x]=1}catch(e){}
+      try{Object.getOwnPropertyNames(v).forEach(function(x){kunci[x]=1})}catch(e){}
+      isi=Object.keys(kunci).slice(0,25).join(', ');
+    }
+    hasil.push(k+' ['+typeof v+']'+(isi?': '+isi:''));
+  });
+  var meta=[].map.call(document.querySelectorAll('meta[http-equiv]'),function(m){return 'meta '+m.httpEquiv+': '+m.content});
+  return (dasar?'':'(pembanding iframe gagal, cuma pakai saringan nama)\n')+(hasil.concat(meta).join('\n')||'gak ada');
+}
 function row(nama){var d=document.createElement('div');d.className='r';d.innerHTML='<b>⏳</b><div><span></span><small></small></div>';d.querySelector('span').textContent=nama;list.appendChild(d);
   return function(ok,ket){d.querySelector('b').textContent=ok?'✅':'❌';d.querySelector('small').textContent=ket||''}}
 function batas(ms,p){return Promise.race([p,new Promise(function(_,rej){setTimeout(function(){rej(new Error('kelamaan ('+ms/1000+' dtk)'))},ms)})])}
@@ -68,10 +103,31 @@ function jalan(){
     };
   });
 
-  Promise.all([t1,t2,t3,t4]).then(function(){
+  // WebRTC gak diatur connect-src. Kandidat "srflx" = server STUN publik ngejawab lewat UDP.
+  var rRtc=row('WebRTC (STUN lewat UDP)');
+  var t5=new Promise(function(done){
+    var pc,tipe={},beres=false;
+    function akhir(ok,ket){if(beres)return;beres=true;try{pc&&pc.close()}catch(_){}rRtc(ok,ket);if(ok)skor.rtc=1;done()}
+    setTimeout(function(){akhir(!!tipe.srflx,'kandidat: '+(Object.keys(tipe).join(', ')||'kosong')+' (kelamaan)')},8000);
+    try{
+      if(!window.RTCPeerConnection)return akhir(false,'RTCPeerConnection gak ada');
+      pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+      pc.createDataChannel('tes');
+      pc.onicecandidate=function(e){
+        if(e.candidate){var m=/ typ (\w+)/.exec(e.candidate.candidate);if(m)tipe[m[1]]=1;if(tipe.srflx)akhir(true,'nyampe ke server STUN')}
+        else akhir(!!tipe.srflx,'kandidat: '+(Object.keys(tipe).join(', ')||'kosong'));
+      };
+      pc.createOffer().then(function(o){return pc.setLocalDescription(o)}).catch(function(e){akhir(false,pesanErr(e))});
+    }catch(e){akhir(false,pesanErr(e))}
+  });
+
+  Promise.all([t1,t2,t3,t4,t5]).then(function(){
     if(csp.length){var c=row('Diblokir aturan keamanan (CSP)');c(false,csp.slice(0,4).join(' | '))}
+    document.getElementById('csp').textContent=aturan?aturan.split(';').map(function(x){return x.trim()}).filter(Boolean).join('\n'):'(gak ada pelanggaran CSP yang ketangkep)';
+    document.getElementById('objek').textContent=objekKhusus();
     hasil.textContent=skor.rt?'✅ BISA nyambung. Catur bisa dibikin langsung kehubung.'
       :(skor.get||skor.img||skor.ws)?'⚠️ Internet sebagian bisa, tapi bolak-balik pesan gagal.'
+      :skor.rtc?'⚠️ HTTP diblokir, tapi WebRTC tembus.'
       :'❌ Kartu gak bisa ke internet sama sekali.';
   });
 }
