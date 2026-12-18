@@ -1,4 +1,4 @@
-# Bikin template statis buat .igstory, .sleepcall, .tiktokqc (bagian yang gak
+# Bikin template statis buat .igstory & .tiktokqc (bagian yang gak
 # berubah: latar, ikon, tombol, menu). Bagian yang berubah (foto profil, nama,
 # teks, durasi, jam) digambar bot.js pakai ffmpeg. Kalau angka posisi di sini
 # diubah, samain juga LAYAR_* di bot.js.
@@ -6,6 +6,7 @@
 # Jalanin dari folder wa-bot:  python3 assets/layar/buat_template.py
 # Butuh Pillow. Digambar 2x lalu dikecilin biar pinggirannya halus.
 # Semua ikon & pola latar digambar sendiri di sini (bukan dari aplikasi aslinya).
+# Template .sleepcall beda: dari screenshot owner (lihat buat_sleepcall.py).
 import math
 import os
 import random
@@ -78,117 +79,6 @@ def igstory():
         cy = y - 16 + i * 16
         d.ellipse(s(1030 - 5, cy - 5, 1030 + 5, cy + 5), fill='white')
     simpan(img, 'igstory.png', W, H)
-
-
-# ─────────────────────────── .sleepcall (1080x2340) ─────────────────────────
-def pola_doodle(d, W, H, warna):
-    """Pola doodle bikinan sendiri: bentuk-bentuk kecil garis tipis acak (seed tetap)."""
-    rnd = random.Random(7)
-    sel = 78
-    for gy in range(0, H + sel, sel):
-        for gx in range(0, W + sel, sel):
-            cx = gx + rnd.uniform(-20, 20)
-            cy = gy + rnd.uniform(-20, 20)
-            r = rnd.uniform(11, 18)
-            jenis = rnd.randrange(8)
-            lw = 2.2
-            if jenis == 0:
-                d.ellipse(s(cx - r, cy - r, cx + r, cy + r), outline=warna, width=int(lw * S))
-            elif jenis == 1:
-                d.rounded_rectangle(s(cx - r, cy - r * 0.7, cx + r, cy + r * 0.7), radius=int(6 * S), outline=warna, width=int(lw * S))
-            elif jenis == 2:   # bintang
-                t = [(cx + r * math.cos(math.pi / 2 + i * math.pi / 5) * (1 if i % 2 == 0 else 0.45),
-                      cy - r * math.sin(math.pi / 2 + i * math.pi / 5) * (1 if i % 2 == 0 else 0.45)) for i in range(10)]
-                d.line([s(*q) for q in t + [t[0]]], fill=warna, width=int(lw * S), joint='curve')
-            elif jenis == 3:
-                hati(d, cx, cy, r / 17, warna, lw)
-            elif jenis == 4:   # not balok
-                d.line([s(cx - r * 0.5, cy + r * 0.6), s(cx - r * 0.5, cy - r * 0.7), s(cx + r * 0.6, cy - r), s(cx + r * 0.6, cy + r * 0.3)],
-                       fill=warna, width=int(lw * S), joint='curve')
-                d.ellipse(s(cx - r * 0.85, cy + r * 0.4, cx - r * 0.25, cy + r * 0.85), outline=warna, width=int(lw * S))
-                d.ellipse(s(cx + r * 0.25, cy + r * 0.1, cx + r * 0.85, cy + r * 0.55), outline=warna, width=int(lw * S))
-            elif jenis == 5:   # awan
-                for ox, oy, rr in ((-0.45, 0.1, 0.45), (0.05, -0.2, 0.6), (0.5, 0.1, 0.42)):
-                    d.ellipse(s(cx + ox * r - rr * r, cy + oy * r - rr * r, cx + ox * r + rr * r, cy + oy * r + rr * r), outline=warna, width=int(lw * S))
-            elif jenis == 6:   # spiral kecil / tanda tambah
-                garis(d, [(cx - r * 0.6, cy), (cx + r * 0.6, cy)], warna, lw)
-                garis(d, [(cx, cy - r * 0.6), (cx, cy + r * 0.6)], warna, lw)
-            else:              # segitiga
-                d.polygon([s(cx, cy - r * 0.8), s(cx + r * 0.8, cy + r * 0.6), s(cx - r * 0.8, cy + r * 0.6)], outline=warna, width=int(lw * S))
-
-
-def sleepcall():
-    W, H = 1080, 2340
-    img, d = kanvas(W, H, (11, 20, 26, 255))
-    pola_doodle(d, W, H, (33, 45, 53, 255))
-    # Tombol bulat kiri atas (kecilin) & kanan atas (tambah orang)
-    bul = (30, 40, 46, 255)
-    d.ellipse(s(22, 108, 114, 200), fill=bul)
-    cx, cy = 68, 154
-    garis(d, [(cx + 4, cy - 4), (cx + 20, cy - 20)], 'white', 4)
-    garis(d, [(cx + 4, cy - 4), (cx + 4, cy - 15)], 'white', 4)
-    garis(d, [(cx + 4, cy - 4), (cx + 15, cy - 4)], 'white', 4)
-    garis(d, [(cx - 4, cy + 4), (cx - 20, cy + 20)], 'white', 4)
-    garis(d, [(cx - 4, cy + 4), (cx - 4, cy + 15)], 'white', 4)
-    garis(d, [(cx - 4, cy + 4), (cx - 15, cy + 4)], 'white', 4)
-    d.ellipse(s(966, 108, 1058, 200), fill=bul)
-    cx, cy = 1006, 154
-    d.ellipse(s(cx - 14, cy - 24, cx + 10, cy), fill='white')
-    d.pieslice(s(cx - 28, cy + 2, cx + 24, cy + 46), 180, 360, fill='white')
-    garis(d, [(cx + 24, cy - 6), (cx + 24, cy + 14)], 'white', 4.5)
-    garis(d, [(cx + 14, cy + 4), (cx + 34, cy + 4)], 'white', 4.5)
-
-    # Panel tombol bawah
-    d.rounded_rectangle(s(228, 1733, 852, 2222), radius=64 * S, fill=(17, 27, 33, 255), outline=(42, 52, 58, 255), width=2 * S)
-    D = 122
-    f_label = font(30)
-    tombol = [
-        (340, 1839, 'Speaker', 'speaker'), (540, 1839, 'Video', 'video'), (740, 1839, 'Mute', 'mute'),
-        (340, 2063, 'More', 'more'), (540, 2063, 'Share', 'share'), (740, 2063, 'End', 'end'),
-    ]
-    for cx, cy, label, ikon in tombol:
-        isi = (255, 255, 255, 255) if ikon == 'speaker' else (234, 0, 56, 255) if ikon == 'end' else (35, 45, 51, 255)
-        d.ellipse(s(cx - D / 2, cy - D / 2, cx + D / 2, cy + D / 2), fill=isi)
-        c = (17, 27, 33, 255) if ikon == 'speaker' else 'white'
-        if ikon == 'speaker':
-            d.polygon([s(cx - 20, cy - 9), s(cx - 10, cy - 9), s(cx + 4, cy - 22), s(cx + 4, cy + 22), s(cx - 10, cy + 9), s(cx - 20, cy + 9)], fill=c)
-            d.arc(s(cx - 2, cy - 14, cx + 22, cy + 14), -55, 55, fill=c, width=int(4 * S))
-        elif ikon == 'video':
-            d.rounded_rectangle(s(cx - 26, cy - 17, cx + 10, cy + 17), radius=6 * S, fill=c)
-            d.polygon([s(cx + 12, cy - 4), s(cx + 26, cy - 14), s(cx + 26, cy + 14), s(cx + 12, cy + 4)], fill=c)
-        elif ikon == 'mute':
-            d.rounded_rectangle(s(cx - 9, cy - 26, cx + 9, cy + 6), radius=9 * S, fill=c)
-            d.arc(s(cx - 17, cy - 14, cx + 17, cy + 16), 0, 180, fill=c, width=int(4 * S))
-            garis(d, [(cx, cy + 16), (cx, cy + 25)], c, 4)
-            garis(d, [(cx - 22, cy - 26), (cx + 22, cy + 24)], (35, 45, 51, 255), 9)
-            garis(d, [(cx - 22, cy - 26), (cx + 22, cy + 24)], c, 4)
-        elif ikon == 'more':
-            for i in (-1, 0, 1):
-                d.ellipse(s(cx + i * 15 - 5, cy - 5, cx + i * 15 + 5, cy + 5), fill=c)
-        elif ikon == 'share':
-            d.rounded_rectangle(s(cx - 22, cy - 18, cx + 22, cy + 20), radius=5 * S, fill=c)
-            d.polygon([s(cx, cy - 10), s(cx + 10, cy + 1), s(cx + 4, cy + 1), s(cx + 4, cy + 11), s(cx - 4, cy + 11), s(cx - 4, cy + 1), s(cx - 10, cy + 1)],
-                      fill=(35, 45, 51, 255))
-        elif ikon == 'end':
-            d.chord(s(cx - 30, cy - 12, cx + 30, cy + 28), 200, 340, fill=c)
-            d.rounded_rectangle(s(cx - 30, cy - 4, cx - 18, cy + 10), radius=4 * S, fill=c)
-            d.rounded_rectangle(s(cx + 18, cy - 4, cx + 30, cy + 10), radius=4 * S, fill=c)
-        d.text(s(cx, cy + 103), label, font=f_label, fill='white', anchor='mm')
-
-    # Bar navigasi Android
-    d.rectangle(s(0, 2252, W, H), fill=(0, 0, 0, 255))
-    ny = 2296
-    for i in range(3):
-        garis(d, [(228 + i * 12, ny - 13), (228 + i * 12, ny + 13)], (170, 170, 170, 255), 3)
-    d.rounded_rectangle(s(522, ny - 15, 558, ny + 15), radius=12 * S, outline=(170, 170, 170, 255), width=int(3 * S))
-    garis(d, [(850, ny - 15), (836, ny), (850, ny + 15)], (170, 170, 170, 255), 3)
-    # Ikon kanan status bar: baterai
-    d.rounded_rectangle(s(970, 42, 1014, 70), radius=9 * S, fill=(90, 96, 100, 255))
-    d.rounded_rectangle(s(1015, 51, 1019, 61), radius=2 * S, fill=(90, 96, 100, 255))
-    for i in range(4):   # sinyal
-        h = 8 + i * 6
-        d.rectangle(s(920 + i * 9, 68 - h, 925 + i * 9, 68), fill='white')
-    simpan(img, 'sleepcall.png', W, H)
 
 
 # ─────────────────────────── .tiktokqc (1080x1500) ──────────────────────────
@@ -269,5 +159,4 @@ def tiktokqc():
 
 
 igstory()
-sleepcall()
 tiktokqc()

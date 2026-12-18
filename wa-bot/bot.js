@@ -575,6 +575,10 @@ async function bikinStickerBrat(teks, out) {
 const IGN_TEMPLATE = path.join(__dirname, 'assets', 'ignotes', 'template.png');
 const FONT_INTER   = path.join(FONT_DIR, 'Inter-Regular.otf');
 const FONT_INTER_B = path.join(FONT_DIR, 'Inter-SemiBold.otf');
+// Roboto (font bawaan Android, lisensi Apache 2.0) — buat .sleepcall biar tulisannya
+// sama persis kayak screenshot telepon WA aslinya.
+const FONT_ROBOTO   = path.join(FONT_DIR, 'Roboto-Regular.ttf');
+const FONT_ROBOTO_M = path.join(FONT_DIR, 'Roboto-Medium.ttf');
 const IGN = {
     W: 1080, H: 1406,
     // Deretan note di atas (sebelum digelapin)
@@ -887,8 +891,6 @@ const LAYAR_FILE = (nama) => {
     if (!fs.existsSync(p)) throw new Error(`file assets/layar/${nama} belum ada di bot`);
     return p;
 };
-/** Jam sekarang WIB "HH:MM" (tanpa Intl, biar aman di Node tanpa data zona waktu). */
-const jamWIB = () => { const d = new Date(Date.now() + 7 * 3600e3); return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`; };
 
 // .igstory — story IG (layar hitam, foto + nama di atas, teks di tengah)
 const IGS = {
@@ -914,26 +916,29 @@ async function bikinIgStory({ foto, nama, teks, jam, out }) {
     } finally { kv.bersih(); }
 }
 
-// .sleepcall — layar telepon WA yang lagi nyambung (nama, durasi, foto bulat besar)
+// .sleepcall — layar telepon WA yang lagi nyambung. Latarnya screenshot asli
+// kiriman owner (sleepcall.jpg, nama/baris e2e/foto lamanya udah dihapus, lihat
+// buat_sleepcall.py); bot tinggal nulis nama, durasi, dan foto di posisi aslinya.
 const SLC = {
     W: 1080, H: 2340,
-    JAM_X: 60, JAM_Y: 56, JAM_PX: 34,
-    NAMA_Y: 140, NAMA_PX: 36, NAMA_MAX: 760, DUR_Y: 184, DUR_PX: 29,
-    AV: 360, AV_CY: 1018,
+    NAMA_Y: 140, NAMA_PX: 30, NAMA_MAX: 760,      // tengah huruf nama (asli: huruf 129–151)
+    DUR_Y: 177, DUR_PX: 25,                        // ganti baris "End-to-end encrypted" (164–190)
+    AV: 360, AV_X: 360, AV_Y: 839,                 // foto bulat asli: (360,839), d ±359
     NAMA_MAKS: 30,
 };
 async function bikinSleepcall({ foto, nama, durasi, out }) {
-    const tpl = LAYAR_FILE('sleepcall.png');
+    const tpl = LAYAR_FILE('sleepcall.jpg');
+    // Roboto belum ke-download? pakai Inter biar tetap jadi (cuma sedikit lebih lebar)
+    const robot = fs.existsSync(FONT_ROBOTO_M) && fs.existsSync(FONT_ROBOTO);
     const ops = [];
     await Promise.all([
-        opsSebaris(ops, jamWIB(), { font: FONT_INTER_B, px: SLC.JAM_PX, x: SLC.JAM_X, y: SLC.JAM_Y, warna: 'white', rata: 'kiri' }),
-        opsSebaris(ops, nama, { font: FONT_INTER_B, px: SLC.NAMA_PX, x: SLC.W / 2, y: SLC.NAMA_Y, warna: 'white', maksW: SLC.NAMA_MAX }),
-        opsSebaris(ops, durasi, { font: FONT_INTER, px: SLC.DUR_PX, x: SLC.W / 2, y: SLC.DUR_Y, warna: '0x8696a0' }),
+        opsSebaris(ops, nama, { font: robot ? FONT_ROBOTO_M : FONT_INTER_B, px: SLC.NAMA_PX, x: SLC.W / 2, y: SLC.NAMA_Y, warna: 'white', maksW: SLC.NAMA_MAX }),
+        opsSebaris(ops, durasi, { font: robot ? FONT_ROBOTO : FONT_INTER, px: SLC.DUR_PX, x: SLC.W / 2, y: SLC.DUR_Y, warna: '0x8f9498' }),
     ]);
     const kv = kanvasFF(SLC.W, SLC.H, '0x0b141a');
     try {
         kv.gambar(tpl);
-        kv.lapis(kv.fotoBulat(foto, nama, SLC.AV, '0x6b7c85'), SLC.W / 2 - SLC.AV / 2, SLC.AV_CY - SLC.AV / 2);
+        kv.lapis(kv.fotoBulat(foto, nama, SLC.AV, '0x6b7c85'), SLC.AV_X, SLC.AV_Y);
         await kv.tulis(ops);
         return await kv.simpan(out);
     } finally { kv.bersih(); }
