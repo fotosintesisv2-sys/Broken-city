@@ -2738,7 +2738,7 @@ function lamaMute(det) {
 //   'semua' → semua stiker bersuara dihapus
 // Yang kena: pesannya dihapus (bot harus admin), video peringatan dikirim,
 // pengirim di-mute 5 detik; kirim lagi (selama di-mute, atau ≤30 menit
-// setelahnya) → mute 10 menit. Owner & admin grup gak dicek.
+// setelahnya) → mute 10 menit. Admin grup & owner juga ikut dicek.
 // Mode 'on' juga: stiker bersuara yang belum pernah dinilai dikirim ke chat
 // pribadi admin grup (+ owner). Admin reply stiker itu: .s = blokir (pesan di
 // grup dihapus + pengirimnya ditindak, ke depannya otomatis kena), .b = biarin.
@@ -6332,8 +6332,11 @@ async function startBot() {
             // Sengaja sebelum await apa pun (cek admin dll) biar pesannya cepet ilang.
             // Command dari orang yang di-mute juga gak dijalanin.
             // key.participantAlt (Baileys 7) = ID lain pengirim (LID ↔ nomor), ikut dicek.
-            const muteKena = isGroup && !msg.key.fromMe && !isOwner &&
+            // Owner cuma bisa kena mute dari anti ranjau, dan perintahnya (.xxx) tetap
+            // jalan biar gak kekunci (mis. masih bisa .antiranjau off).
+            let muteKena = isGroup && !msg.key.fromMe &&
                 (cariMute(jidChat, senderNum) || (msg.key.participantAlt && cariMute(jidChat, normNum(msg.key.participantAlt))));
+            if (muteKena && isOwner && (muteKena.by !== 'antiaudio' || lower.startsWith('.'))) muteKena = null;
             if (muteKena) {
                 // Lagi di-mute 5 detik dari anti-audio tapi masih ngirim stiker bersuara
                 // → langsung naik jadi mute 10 menit (+ video peringatan lagi).
@@ -6355,7 +6358,8 @@ async function startBot() {
             const isAdmin   = isGroup ? await isSenderAdmin(sock, jidChat, rawSenderJid) : false;
 
             // ── ANTI AUDIO: cek stiker bersuara (lihat hukumAntiAudio) ──────
-            const aaMode = isGroup && !msg.key.fromMe && !isOwner && !isAdmin ? antiAudio.grup[jidChat] : null;
+            // Admin & owner juga ikut dicek; cuma pesan bot sendiri yang dilewatin.
+            const aaMode = isGroup && !msg.key.fromMe ? antiAudio.grup[jidChat] : null;
             const aaStiker = aaMode ? audioStikerDari(mc) : null;
             if (aaStiker) {
                 let alasan = null;
@@ -9579,7 +9583,7 @@ async function startBot() {
                         '`.antiranjau tandai`  (reply stikernya) stiker itu selalu dihapus',
                         '`.antiranjau lepas`  (reply stikernya) cabut tanda blokir/biarin, nanti dinilai ulang',
                         '`.antiranjau cek`  (reply stikernya) liat hasil ukur suaranya',
-                    ], `yang kena: stikernya dihapus, pengirim di-mute ${lamaMute(AA_MUTE_AWAL)}, ngulang = ${lamaMute(AA_MUTE_LANJUT)}. Admin gak dicek. Bot harus admin.`));
+                    ], `yang kena: stikernya dihapus, pengirim di-mute ${lamaMute(AA_MUTE_AWAL)}, ngulang = ${lamaMute(AA_MUTE_LANJUT)}. Admin & owner juga kena. Bot harus admin.`));
                     return;
                 }
                 if (['on', 'semua', 'off'].includes(aaCmd)) {
