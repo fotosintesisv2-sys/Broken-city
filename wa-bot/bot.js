@@ -640,12 +640,129 @@ function ignPotong(teks, n) {
 const ignAcak = (arr, n) => [...arr].sort(() => Math.random() - 0.5).slice(0, n);
 
 /**
+ * Kanvas ffmpeg: gambar disusun lapis demi lapis, dirender SEKALI jalan
+ * (1 proses ffmpeg, filter_complex). Dipakai .ignotes, .igstory, .sleepcall,
+ * .tiktokqc. Teks lewat drawtext + file teks (persis apa adanya), emoji
+ * ditempel dari Twemoji (emoji yang sama cukup diunduh sekali).
+ * Wajib panggil bersih() di finally.
+ */
+function kanvasFF(W, H, warna = 'white') {
+    const args = ['-v', 'error', '-y'], graph = [], files = [], emojiFiles = [];
+    const unduhan = new Map();   // emoji → indeks input (null = gagal diunduh)
+    let nInput = 0, last = 'bg';
+    graph.push(`color=c=${warna}:s=${W}x${H}:d=1,format=rgba[bg]`);
+    const kv = {
+        /** Tambah file input, balikin indeksnya. */
+        input(p) { args.push('-i', p); return nInput++; },
+        teksFile(t) { const f = drawTextFile(t); files.push(f); return f; },
+        /** Filter: bikin lingkaran (alpha di luar lingkaran d px = 0). */
+        bulat: (d) => `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*clip(${d / 2}-hypot(X-${d / 2 - 0.5},Y-${d / 2 - 0.5})+0.5,0,1)'`,
+        /** Sumber: kotak w×h warna polos dengan sudut tumpul r. */
+        tumpul(w, h, r, warnaIsi) {
+            r = Math.min(r, h / 2);
+            return `color=c=${warnaIsi}:s=${w}x${h}:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
+                `a='255*clip(${r}+0.5-hypot(max(0,max(${r}-X,X-(W-1-${r}))),max(0,max(${r}-Y,Y-(H-1-${r})))),0,1)'`;
+        },
+        /** Sumber: foto bulat d px; tanpa foto → bulatan abu + huruf depan nama. */
+        fotoBulat(foto, nama, d, warnaKosong = '0xc5c7d0') {
+            if (foto) return `[${kv.input(foto)}:v]scale=${d}:${d}:force_original_aspect_ratio=increase,crop=${d}:${d},setsar=1,${kv.bulat(d)}`;
+            const awal = ([...String(nama)].find(c => /[\p{L}\p{N}]/u.test(c)) || '?').toUpperCase();
+            return `color=c=${warnaKosong}:s=${d}x${d}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(kv.teksFile(awal))}:` +
+                `fontsize=${Math.round(d * 0.46)}:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2,${kv.bulat(d)}`;
+        },
+        /** Tempel sumber (label "[x]" atau rantai filter yang diakhiri sumber) di (x, y). */
+        tempel(src, x, y) { const lbl = `l${graph.length}`; graph.push(`[${last}]${src}overlay=${Math.round(x)}:${Math.round(y)}:format=rgb[${lbl}]`); last = lbl; },
+        /** Bikin sumber dari filter lalu tempel di (x, y). */
+        lapis(filter, x, y) { const s = `s${graph.length}`; graph.push(`${filter}[${s}]`); kv.tempel(`[${s}]`, x, y); },
+        /** Tempel file gambar (mis. template) di (x, y). */
+        gambar(p, x = 0, y = 0) { kv.tempel(`[${kv.input(p)}:v]`, x, y); },
+        /** Terapin filter ke seluruh kanvas (mis. drawbox gelapin). */
+        saring(f) { const lbl = `l${graph.length}`; graph.push(`[${last}]${f}[${lbl}]`); last = lbl; },
+        /** Gambar op dari opsBaris: {text,font,size,color,x,y} / {emoji,x,y,size}. */
+        async tulis(daftar) {
+            const yAlign = await dtYAlign();
+            const draw = daftar.filter(o => o.text).map(o =>
+                `drawtext=${dtFont(o.font)}${dtText(kv.teksFile(o.text))}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}`);
+            if (draw.length) kv.saring(draw.join(','));
+            for (const o of daftar.filter(o => o.emoji)) {
+                if (!unduhan.has(o.emoji)) {
+                    let p = null;
+                    try { p = await ambilEmoji(o.emoji); emojiFiles.push(p); } catch (e) { console.warn('[emoji] gagal ambil', o.emoji, e.message); }
+                    unduhan.set(o.emoji, p ? kv.input(p) : null);
+                }
+                const idx = unduhan.get(o.emoji);
+                if (idx !== null) kv.lapis(`[${idx}:v]scale=${o.size}:${o.size}`, o.x, o.y);
+            }
+        },
+        /** Render ke JPG. */
+        async simpan(out) {
+            await execFileP('ffmpeg', [...args, '-filter_complex', graph.join(';'), '-map', `[${last}]`,
+                '-frames:v', '1', '-pix_fmt', 'yuvj444p', '-q:v', '2', out], { timeout: 60000 });
+            if (!fs.existsSync(out) || fs.statSync(out).size < 1000) throw new Error('hasil gambarnya kosong');
+            return out;
+        },
+        bersih() { clean(...files, ...emojiFiles); },
+    };
+    return kv;
+}
+
+/**
+ * Susun paragraf (boleh emoji): pilih ukuran terbesar dari daftar px yang muat
+ * ≤ maksBaris baris selebar maksW. Kata panjang dipotong (ignPecahKata).
+ */
+async function susunParagraf(teks, { font, px: daftarPx, maksW, maksBaris, spasi, errPanjang }) {
+    const kata = ignPecahKata(teks);
+    const REF = daftarPx[0];
+    const M = await ignUkurKata(kata.map(x => x.teks), font, REF);
+    // jarak(i) = jarak sebelum kata ke-i kalau masih sebaris (potongan sambung: rapet).
+    const jarak = (i, k) => (kata[i].sambung ? M.gap : M.space) * k;
+    const bungkus = (k) => {
+        const lines = [[]];
+        let cur = 0;
+        M.words.forEach((w, i) => {
+            const ww = w.w * k, sp = jarak(i, k);
+            if (lines[lines.length - 1].length && cur + sp + ww > maksW) { lines.push([]); cur = 0; }
+            cur += (lines[lines.length - 1].length ? sp : 0) + ww;
+            lines[lines.length - 1].push(i);
+        });
+        return lines;
+    };
+    let px = daftarPx[daftarPx.length - 1], baris = bungkus(px / REF);
+    for (const s of daftarPx) { const l = bungkus(s / REF); if (l.length <= maksBaris) { px = s; baris = l; break; } }
+    if (baris.length > maksBaris) throw new Error(errPanjang || 'teksnya kepanjangan');
+    const k = px / REF, lh = px * spasi;
+    const lebar = baris.map(idx => idx.reduce((a, j, n) => a + M.words[j].w * k + (n ? jarak(j, k) : 0), 0));
+    return { M, k, px, lh, baris, lebar, jarak, lebarMaks: Math.max(...lebar), tinggi: baris.length * lh, font };
+}
+
+/** Taruh paragraf hasil susunParagraf: x = kiri (rata kiri) atau tengah (rata tengah), y = atas baris pertama. */
+function opsParagraf(ops, P, x, y, warna, rata = 'kiri') {
+    P.baris.forEach((idx, i) => {
+        let bx = rata === 'tengah' ? x - P.lebar[i] / 2 : x;
+        idx.forEach((j, n) => {
+            if (n) bx += P.jarak(j, P.k);
+            opsBaris(ops, P.M, [P.M.words[j]], P.k, bx, 0, y + i * P.lh + (P.lh - P.M.refH * P.k) / 2,
+                { font: P.font, size: P.px, color: warna });
+            bx += P.M.words[j].w * P.k;
+        });
+    });
+}
+
+/** Teks satu baris di tengah x, tengah huruf patokan di y (boleh emoji). Kekecilin kalau > maksW. */
+async function opsSebaris(ops, teks, { font, px, x, y, warna, maksW = Infinity, rata = 'tengah' }) {
+    const u = await ignUkur(teks, font, px);
+    const k = Math.min(1, maksW / Math.max(1, u.w));
+    const x0 = rata === 'tengah' ? x - u.w * k / 2 : x;
+    opsBaris(ops, u.M, u.M.words, k, x0, u.M.space * k, y - u.M.refH * k / 2, { font, size: Math.round(px * k), color: warna });
+    return u.w * k;
+}
+
+/**
  * @param {{foto: string|null, nama: string, pesan: string, detik: number, out: string}} o
  *        foto = path gambar foto profil; null → bulatan abu + huruf depan nama.
  */
 async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
     if (!fs.existsSync(IGN_TEMPLATE)) throw new Error('file assets/ignotes/template.png belum ada di bot');
-    const yAlign = await dtYAlign();
     const opsAtas = [], ops = [];
 
     // Hiasan deretan atas: nama acak, inisial, warna, note pendek (yang terakhir kepotong, tanpa note).
@@ -658,13 +775,12 @@ async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
     for (let i = 1; i < kataAwal.length && [...`${catatPembuat} ${kataAwal[i]}`].length <= 9; i++) catatPembuat += ' ' + kataAwal[i];
     if (catatPembuat !== pesan) catatPembuat += '...';
 
-    const kataPesan = ignPecahKata(pesan);
-    const REF = IGN.TEKS_PX[0];
-    const [kN, kS, kB, kP, kL, kC, ukurLain] = await Promise.all([
+    const [kN, kS, kB, P, kL, kC, ukurLain] = await Promise.all([
         ignUkur(nama, FONT_INTER_B, IGN.KEPALA_PX),
         ignUkur(`· ${detik} detik`, FONT_INTER, IGN.KEPALA_PX),
         ignUkur(`Balas ke ${ignPotong(nama.split(' ')[0], 16)}`, FONT_INTER, IGN.BALAS_PX),
-        ignUkurKata(kataPesan.map(x => x.teks), FONT_INTER, REF),
+        susunParagraf(pesan, { font: FONT_INTER, px: IGN.TEKS_PX, maksW: IGN.BUB_TEKS_MAX, maksBaris: IGN.BARIS_MAKS,
+            spasi: IGN.SPASI, errPanjang: 'pesannya kepanjangan buat gelembung note' }),
         ignUkur(ignPotong(nama, IGN.LABEL_MAKS), FONT_INTER, IGN.LABEL_PX),
         ignUkur(catatPembuat, FONT_INTER, IGN.CATAT_PX),
         ukurTeks(catatLain, FONT_INTER, IGN.CATAT_PX),
@@ -716,117 +832,138 @@ async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
     opsBaris(ops, kB.M, kB.M.words, kb, IGN.BALAS_X, kB.M.space * kb, IGN.BALAS_Y - kB.M.refH * kb / 2,
         { font: FONT_INTER, size: Math.round(IGN.BALAS_PX * kb), color: '0xa8a8b3' });
 
-    // ── Isi note: ukuran terbesar yang muat ≤ BARIS_MAKS baris (rata kiri). ──
-    // jarak(i) = jarak sebelum kata ke-i kalau masih sebaris (potongan sambung: rapet).
-    const jarak = (i, k) => (kataPesan[i].sambung ? kP.gap : kP.space) * k;
-    const bungkus = (k) => {
-        const lines = [[]];
-        let cur = 0;
-        kP.words.forEach((w, i) => {
-            const ww = w.w * k, sp = jarak(i, k);
-            if (lines[lines.length - 1].length && cur + sp + ww > IGN.BUB_TEKS_MAX) { lines.push([]); cur = 0; }
-            cur += (lines[lines.length - 1].length ? sp : 0) + ww;
-            lines[lines.length - 1].push(i);
-        });
-        return lines;
-    };
-    let px = IGN.TEKS_PX[IGN.TEKS_PX.length - 1], baris = bungkus(px / REF);
-    for (const s of IGN.TEKS_PX) { const l = bungkus(s / REF); if (l.length <= IGN.BARIS_MAKS) { px = s; baris = l; break; } }
-    if (baris.length > IGN.BARIS_MAKS) throw new Error('pesannya kepanjangan buat gelembung note');
-    const k = px / REF;
-    const lh = px * IGN.SPASI;
-    const lebarBaris = baris.map(idx => idx.reduce((a, j, n) => a + kP.words[j].w * k + (n ? jarak(j, k) : 0), 0));
-    const bw = Math.round(Math.max(...lebarBaris, 60) + IGN.BUB_PADX * 2);
-    const bh = Math.round(baris.length * lh + IGN.BUB_PADY * 2);
+    // ── Isi note (rata kiri) di gelembung ──
+    const bw = Math.round(Math.max(P.lebarMaks, 60) + IGN.BUB_PADX * 2);
+    const bh = Math.round(P.tinggi + IGN.BUB_PADY * 2);
     const by = Math.round(Math.min(Math.max(IGN.AV_CY + IGN.BUB_GESER - bh / 2, IGN.BUB_ATAS), IGN.BUB_BAWAH - bh));
-    baris.forEach((idx, i) => {
-        let bx = IGN.BUB_X + IGN.BUB_PADX;
-        idx.forEach((j, n) => {
-            if (n) bx += jarak(j, k);
-            opsBaris(ops, kP, [kP.words[j]], k, bx, 0, by + IGN.BUB_PADY + i * lh + (lh - kP.refH * k) / 2,
-                { font: FONT_INTER, size: px, color: '0x262626' });
-            bx += kP.words[j].w * k;
-        });
-    });
+    opsParagraf(ops, P, IGN.BUB_X + IGN.BUB_PADX, by + IGN.BUB_PADY, '0x262626');
 
-    // ── Rakit gambar pakai ffmpeg ──
-    const files = [], emojiFiles = [];
+    // ── Rakit gambar ──
+    const kv = kanvasFF(IGN.W, IGN.H);
     try {
-        const args = ['-v', 'error', '-y', '-i', IGN_TEMPLATE];
-        let n = 0;   // indeks input terakhir
-        if (foto) { args.push('-i', foto); n++; }
-        const bulat = (d) => `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*clip(${d / 2}-hypot(X-${d / 2 - 0.5},Y-${d / 2 - 0.5})+0.5,0,1)'`;
-        const tumpul = (w, h, r, warnaIsi) => {
-            r = Math.min(r, h / 2);
-            return `color=c=${warnaIsi}:s=${w}x${h}:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
-                `a='255*clip(${r}+0.5-hypot(max(0,max(${r}-X,X-(W-1-${r}))),max(0,max(${r}-Y,Y-(H-1-${r})))),0,1)'`;
-        };
-        const teksFile = (t) => { const f = drawTextFile(t); files.push(f); return f; };
         const A = IGN.AV, D = IGN.BARIS_D;
-        const graph = [];
-        // Foto profil (dipakai 2x: lembar + deretan atas)
-        if (foto) graph.push(`[1:v]scale=${A}:${A}:force_original_aspect_ratio=increase,crop=${A}:${A},setsar=1,${bulat(A)},split=2[av][avk0]`, `[avk0]scale=${D}:${D}[avk]`);
-        else {
-            const awal = ([...nama].find(c => /[\p{L}\p{N}]/u.test(c)) || '?').toUpperCase();
-            graph.push(`color=c=0xc5c7d0:s=${A}x${A}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(teksFile(awal))}:fontsize=84:fontcolor=white:` +
-                `x=(w-text_w)/2:y=(h-text_h)/2,${bulat(A)},split=2[av][avk0]`, `[avk0]scale=${D}:${D}[avk]`);
-        }
-        let last = 'bg';
-        graph.push(`color=c=white:s=${IGN.W}x${IGN.H}:d=1,format=rgba[bg]`);
-        const tempel = (src, x, y) => { const lbl = `l${graph.length}`; graph.push(`[${last}]${src}overlay=${Math.round(x)}:${Math.round(y)}:format=rgb[${lbl}]`); last = lbl; };
-        const lapis = (filter, x, y) => { const s = `s${graph.length}`; graph.push(`${filter}[${s}]`); tempel(`[${s}]`, x, y); };
-        // Deretan atas: bulatan, gelembung note kecil
         const titik = (cx, cy, d, dalam) => {
-            lapis(`color=c=white:s=${d}x${d}:d=1,${bulat(d)}`, cx - d / 2, cy - d / 2);
-            lapis(`color=c=0x7386ad:s=${dalam}x${dalam}:d=1,${bulat(dalam)}`, cx - dalam / 2, cy - dalam / 2);
+            kv.lapis(`color=c=white:s=${d}x${d}:d=1,${kv.bulat(d)}`, cx - d / 2, cy - d / 2);
+            kv.lapis(`color=c=0x7386ad:s=${dalam}x${dalam}:d=1,${kv.bulat(dalam)}`, cx - dalam / 2, cy - dalam / 2);
         };
+        // Deretan atas: bulatan, gelembung note kecil, teks
         for (const b of bulatan) {
             if (b.isi === 'foto') {
-                tempel('[avk]', b.x, IGN.BARIS_CY - D / 2);
+                kv.lapis(kv.fotoBulat(foto, nama, D), b.x, IGN.BARIS_CY - D / 2);
                 titik(b.x + D * 0.85, IGN.BARIS_CY + D * 0.35, 42, 32);
-            }
-            else lapis(`color=c=${b.isi.warna}:s=${D}x${D}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(teksFile(b.isi.inisial))}:` +
-                `fontsize=64:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2,${bulat(D)}`, b.x, IGN.BARIS_CY - D / 2);
+            } else kv.lapis(`color=c=${b.isi.warna}:s=${D}x${D}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(kv.teksFile(b.isi.inisial))}:` +
+                `fontsize=64:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2,${kv.bulat(D)}`, b.x, IGN.BARIS_CY - D / 2);
         }
         for (const c of catatan) {
             const w = Math.round(c.w + 36);
-            lapis(tumpul(w, IGN.CATAT_H, IGN.CATAT_H / 2, '0xefeff2'), Math.min(Math.max(c.cx - w / 2, 8), IGN.W - 8 - w), IGN.CATAT_Y - IGN.CATAT_H / 2);
+            kv.lapis(kv.tumpul(w, IGN.CATAT_H, IGN.CATAT_H / 2, '0xefeff2'), Math.min(Math.max(c.cx - w / 2, 8), IGN.W - 8 - w), IGN.CATAT_Y - IGN.CATAT_H / 2);
         }
-        // Teks & emoji: drawtext semua teks, terus emoji ditempel (emoji yang sama diunduh sekali).
-        const unduhan = new Map();
-        const tulis = async (daftar) => {
-            const draw = daftar.filter(o => o.text).map(o =>
-                `drawtext=${dtFont(o.font)}${dtText(teksFile(o.text))}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}`);
-            if (draw.length) { const lbl = `l${graph.length}`; graph.push(`[${last}]${draw.join(',')}[${lbl}]`); last = lbl; }
-            for (const o of daftar.filter(o => o.emoji)) {
-                if (!unduhan.has(o.emoji)) {
-                    let p = null;
-                    try { p = await ambilEmoji(o.emoji); emojiFiles.push(p); } catch (e) { console.warn('[emoji] gagal ambil', o.emoji, e.message); }
-                    if (p) { args.push('-i', p); n++; }
-                    unduhan.set(o.emoji, p ? n : null);
-                }
-                const idx = unduhan.get(o.emoji);
-                if (idx === null) continue;
-                lapis(`[${idx}:v]scale=${o.size}:${o.size}`, o.x, o.y);
-            }
-        };
-        await tulis(opsAtas);
+        await kv.tulis(opsAtas);
         // Gelapin seluruhnya; bagian bawah ketutup lembar putih template.
-        { const lbl = `l${graph.length}`; graph.push(`[${last}]drawbox=x=0:y=0:w=iw:h=ih:color=${IGN.GELAP}:t=fill[${lbl}]`); last = lbl; }
-        tempel('[0:v]', 0, 0);
-        // Lembar balasan: foto profil + titik, gelembung note, teks
+        kv.saring(`drawbox=x=0:y=0:w=iw:h=ih:color=${IGN.GELAP}:t=fill`);
+        kv.gambar(IGN_TEMPLATE);
+        // Lembar balasan: cincin abu + foto profil + titik, gelembung note, teks
         const dLuar = A + 2 * (IGN.CELAH + IGN.CINCIN), dPutih = A + 2 * IGN.CELAH;
-        lapis(`color=c=${IGN.CINCIN_WARNA}:s=${dLuar}x${dLuar}:d=1,${bulat(dLuar)}`, IGN.AV_X + A / 2 - dLuar / 2, IGN.AV_CY - dLuar / 2);
-        lapis(`color=c=white:s=${dPutih}x${dPutih}:d=1,${bulat(dPutih)}`, IGN.AV_X + A / 2 - dPutih / 2, IGN.AV_CY - dPutih / 2);
-        tempel('[av]', IGN.AV_X, IGN.AV_CY - A / 2);
+        kv.lapis(`color=c=${IGN.CINCIN_WARNA}:s=${dLuar}x${dLuar}:d=1,${kv.bulat(dLuar)}`, IGN.AV_X + A / 2 - dLuar / 2, IGN.AV_CY - dLuar / 2);
+        kv.lapis(`color=c=white:s=${dPutih}x${dPutih}:d=1,${kv.bulat(dPutih)}`, IGN.AV_X + A / 2 - dPutih / 2, IGN.AV_CY - dPutih / 2);
+        kv.lapis(kv.fotoBulat(foto, nama, A), IGN.AV_X, IGN.AV_CY - A / 2);
         titik(IGN.TITIK_X, IGN.TITIK_Y, IGN.TITIK_D, IGN.TITIK_DALAM);
-        lapis(tumpul(bw, bh, IGN.BUB_R, '0xeceef9'), IGN.BUB_X, by);
-        await tulis(ops);
-        args.push('-filter_complex', graph.join(';'), '-map', `[${last}]`, '-frames:v', '1', '-pix_fmt', 'yuvj444p', '-q:v', '2', out);
-        await execFileP('ffmpeg', args, { timeout: 60000 });
-        if (!fs.existsSync(out) || fs.statSync(out).size < 1000) throw new Error('hasil gambarnya kosong');
-        return out;
-    } finally { clean(...files, ...emojiFiles); }
+        kv.lapis(kv.tumpul(bw, bh, IGN.BUB_R, '0xeceef9'), IGN.BUB_X, by);
+        await kv.tulis(ops);
+        return await kv.simpan(out);
+    } finally { kv.bersih(); }
+}
+
+// ============================================================
+//  LAYAR TIRUAN BUAT LUCU-LUCUAN (.igstory, .sleepcall, .tiktokqc)
+// ============================================================
+// Template statisnya di assets/layar/*.png (dibikin buat_template.py, semua ikon
+// & pola latar digambar sendiri, tanpa logo aplikasinya). Angka posisi di sini
+// harus sama dengan template. Foto profil: foto yang dikirim/di-reply, kalau
+// gak ada foto profil WA pengirim, kalau gak ada juga huruf depan nama.
+const LAYAR_DIR = path.join(__dirname, 'assets', 'layar');
+const LAYAR_FILE = (nama) => {
+    const p = path.join(LAYAR_DIR, nama);
+    if (!fs.existsSync(p)) throw new Error(`file assets/layar/${nama} belum ada di bot`);
+    return p;
+};
+/** Jam sekarang WIB "HH:MM" (tanpa Intl, biar aman di Node tanpa data zona waktu). */
+const jamWIB = () => { const d = new Date(Date.now() + 7 * 3600e3); return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`; };
+
+// .igstory — story IG (layar hitam, foto + nama di atas, teks di tengah)
+const IGS = {
+    W: 1080, H: 1920,
+    AV: 96, AV_X: 28, AV_CY: 118,
+    NAMA_X: 142, NAMA_PX: 36, NAMA_MAX: 620,
+    TEKS_PX: [64, 56, 50, 44, 38, 34], TEKS_MAX: 920, BARIS_MAKS: 14, SPASI: 1.3, TEKS_CY: 950,
+    NAMA_MAKS: 30, TEKS_MAKS: 250,
+};
+async function bikinIgStory({ foto, nama, teks, jam, out }) {
+    const tpl = LAYAR_FILE('igstory.png');
+    const ops = [];
+    const P = await susunParagraf(teks, { font: FONT_INTER_B, px: IGS.TEKS_PX, maksW: IGS.TEKS_MAX, maksBaris: IGS.BARIS_MAKS, spasi: IGS.SPASI });
+    const wNama = await opsSebaris(ops, nama, { font: FONT_INTER_B, px: IGS.NAMA_PX, x: IGS.NAMA_X, y: IGS.AV_CY, warna: 'white', maksW: IGS.NAMA_MAX, rata: 'kiri' });
+    await opsSebaris(ops, `${jam} j`, { font: FONT_INTER, px: IGS.NAMA_PX, x: IGS.NAMA_X + wNama + 18, y: IGS.AV_CY, warna: '0xb3b3b3', rata: 'kiri' });
+    opsParagraf(ops, P, IGS.W / 2, IGS.TEKS_CY - P.tinggi / 2, 'white', 'tengah');
+    const kv = kanvasFF(IGS.W, IGS.H, 'black');
+    try {
+        kv.gambar(tpl);
+        kv.lapis(kv.fotoBulat(foto, nama, IGS.AV, '0x555555'), IGS.AV_X, IGS.AV_CY - IGS.AV / 2);
+        await kv.tulis(ops);
+        return await kv.simpan(out);
+    } finally { kv.bersih(); }
+}
+
+// .sleepcall — layar telepon WA yang lagi nyambung (nama, durasi, foto bulat besar)
+const SLC = {
+    W: 1080, H: 2340,
+    JAM_X: 60, JAM_Y: 56, JAM_PX: 34,
+    NAMA_Y: 140, NAMA_PX: 36, NAMA_MAX: 760, DUR_Y: 184, DUR_PX: 29,
+    AV: 360, AV_CY: 1018,
+    NAMA_MAKS: 30,
+};
+async function bikinSleepcall({ foto, nama, durasi, out }) {
+    const tpl = LAYAR_FILE('sleepcall.png');
+    const ops = [];
+    await Promise.all([
+        opsSebaris(ops, jamWIB(), { font: FONT_INTER_B, px: SLC.JAM_PX, x: SLC.JAM_X, y: SLC.JAM_Y, warna: 'white', rata: 'kiri' }),
+        opsSebaris(ops, nama, { font: FONT_INTER_B, px: SLC.NAMA_PX, x: SLC.W / 2, y: SLC.NAMA_Y, warna: 'white', maksW: SLC.NAMA_MAX }),
+        opsSebaris(ops, durasi, { font: FONT_INTER, px: SLC.DUR_PX, x: SLC.W / 2, y: SLC.DUR_Y, warna: '0x8696a0' }),
+    ]);
+    const kv = kanvasFF(SLC.W, SLC.H, '0x0b141a');
+    try {
+        kv.gambar(tpl);
+        kv.lapis(kv.fotoBulat(foto, nama, SLC.AV, '0x6b7c85'), SLC.W / 2 - SLC.AV / 2, SLC.AV_CY - SLC.AV / 2);
+        await kv.tulis(ops);
+        return await kv.simpan(out);
+    } finally { kv.bersih(); }
+}
+
+// .tiktokqc — pesan chat TikTok yang lagi ditekan lama (bar reaksi + menu)
+const TQC = {
+    W: 1080, H: 1500,
+    AV: 84, AV_X: 34, BUB_X: 138, BUB_BAWAH: 836, BUB_PADX: 30, BUB_PADY: 22, BUB_R: 30,
+    TEKS_PX: [40, 36, 32, 28, 25, 22], TEKS_MAX: 700, BARIS_MAKS: 7, SPASI: 1.4,
+    REAKSI_X: 60, REAKSI_SELA: 18, REAKSI_BAYANG: 20,   // reaksi.png punya pinggiran bayangan 20px
+    TEKS_MAKS: 200,
+};
+async function bikinTiktokQc({ foto, nama, teks, out }) {
+    const tpl = LAYAR_FILE('tiktokqc.png'), reaksi = LAYAR_FILE('reaksi.png');
+    const ops = [];
+    const P = await susunParagraf(teks, { font: FONT_INTER, px: TQC.TEKS_PX, maksW: TQC.TEKS_MAX, maksBaris: TQC.BARIS_MAKS, spasi: TQC.SPASI });
+    const bw = Math.round(Math.max(P.lebarMaks, 40) + TQC.BUB_PADX * 2);
+    const bh = Math.round(P.tinggi + TQC.BUB_PADY * 2);
+    const by = TQC.BUB_BAWAH - bh;
+    opsParagraf(ops, P, TQC.BUB_X + TQC.BUB_PADX, by + TQC.BUB_PADY, '0x161823');
+    const kv = kanvasFF(TQC.W, TQC.H);
+    try {
+        kv.gambar(tpl);
+        kv.gambar(reaksi, TQC.REAKSI_X - TQC.REAKSI_BAYANG, by - TQC.REAKSI_SELA - 156 + TQC.REAKSI_BAYANG);
+        kv.lapis(kv.fotoBulat(foto, nama, TQC.AV), TQC.AV_X, by);
+        kv.lapis(kv.tumpul(bw, bh, TQC.BUB_R, '0xefeff1'), TQC.BUB_X, by);
+        await kv.tulis(ops);
+        return await kv.simpan(out);
+    } finally { kv.bersih(); }
 }
 
 // ============================================================
@@ -5913,6 +6050,7 @@ const CD = {
     storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
     react:       10,  // .react — sampai 20 pesan stiker sekali jalan
     ignotes:     10,  // .ignotes — 1 render ffmpeg ±1 dtk
+    layar:       10,  // .igstory / .sleepcall / .tiktokqc — 1 render ffmpeg (cooldown per command)
 };
 
 // ============================================================
@@ -6107,6 +6245,9 @@ const MENU_SECTIONS = [
         ['.meme <teks>',     'Bikin meme (ada juga .memetop & .meme2)'],
         ['.teks <teks>',     'Tempel tulisan di foto/video'],
         ['.ignotes <nama>|<pesan>', 'Gambar balasan notes ala IG (foto = foto profilnya)'],
+        ['.igstory <nama>|<teks>', 'Gambar story IG (foto = foto profilnya)'],
+        ['.sleepcall <nama>|<durasi>', 'Gambar layar telepon WA lagi nyambung'],
+        ['.tiktokqc <teks>', 'Gambar chat TikTok yang lagi ditekan lama'],
         ['.toanime',         'Efek kartun'],
         ['.getpp @user',     'Ambil foto profil orang'],
         ['.qr <teks>',       'Bikin QR code'],
@@ -9763,6 +9904,25 @@ async function startBot() {
 
 
 
+            // Foto profil buat gambar tiruan (.ignotes, .igstory, .sleepcall, .tiktokqc):
+            // foto yang dikirim/di-reply → foto profil WA pengirim → null (huruf depan nama).
+            // Balikin path file sementara (wajib clean) atau null.
+            const fotoLayar = async () => {
+                let buf = await getImageBuffer();
+                if (!buf) {
+                    for (const j of [rawSenderJid, msg.key.participantAlt].filter(Boolean)) {
+                        try {
+                            const url = await sock.profilePictureUrl(j, 'image');
+                            if (url) { buf = (await axios.get(url, { responseType: 'arraybuffer', timeout: 20000 })).data; break; }
+                        } catch { /* diprivat / gak pasang foto → coba berikutnya */ }
+                    }
+                }
+                if (!buf) return null;
+                const p = tmp('jpg');
+                fs.writeFileSync(p, buf);
+                return p;
+            };
+
             // .ignotes nama | pesan — gambar balasan note ala Instagram. Foto (caption /
             // reply) jadi foto profil (lembar + deretan note atas); tanpa foto → foto profil WA pengirim,
             // gak ada juga → huruf depan nama. Tanpa "|" → nama = nama WA pengirim.
@@ -9785,19 +9945,68 @@ async function startBot() {
                 let foto = null;
                 const out = tmp('jpg');
                 try {
-                    let buf = await getImageBuffer();
-                    if (!buf) {
-                        for (const j of [rawSenderJid, msg.key.participantAlt].filter(Boolean)) {
-                            try {
-                                const url = await sock.profilePictureUrl(j, 'image');
-                                if (url) { buf = (await axios.get(url, { responseType: 'arraybuffer', timeout: 20000 })).data; break; }
-                            } catch { /* diprivat / gak pasang foto → coba berikutnya */ }
-                        }
-                    }
-                    if (buf) { foto = tmp('jpg'); fs.writeFileSync(foto, buf); }
+                    foto = await fotoLayar();
                     await bikinIgNotes({ foto, nama, pesan, detik: 1 + Math.floor(Math.random() * 59), out });
                     await kirimGambar(out, `📝 *IG Notes* · ${nama}`);
                 } catch (e) { clean(out); await balas(gagal(e, 'bikin gambar notes')); }
+                finally { clean(foto); }
+                return;
+            }
+
+            // .igstory <nama> | <teks> · .sleepcall <nama> | <durasi> · .tiktokqc <teks>
+            // Gambar layar tiruan buat lucu-lucuan (story IG, telepon WA, chat TikTok
+            // ditekan lama). Foto profil sama kayak .ignotes (fotoLayar).
+            const cmdLayar = (lower.match(/^\.(igstory|sleepcall|tiktokqc)(?=\s|$)/) || capLow.match(/^\.(igstory|sleepcall|tiktokqc)(?=\s|$)/) || [])[1];
+            if (cmdLayar) {
+                const rawCmd = lower.startsWith(`.${cmdLayar}`) ? text : capRaw;
+                const isi = rawCmd.slice(cmdLayar.length + 1).replace(/\s+/g, ' ').trim();
+                const bagi = isi.indexOf('|');
+                const kiri = bagi >= 0 ? isi.slice(0, bagi).trim() : '';
+                const kanan = (bagi >= 0 ? isi.slice(bagi + 1) : isi).trim();
+                const namaWA = String(msg.pushName || '').trim() || 'kamu';
+                const bantuan = {
+                    igstory: caraPakai('.igstory <nama> | <teks>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .igstory novice | when yah\n' +
+                        '> tanpa foto = foto profil WA kamu · tanpa "|" = nama WA kamu'),
+                    sleepcall: caraPakai('.sleepcall <nama> | <durasi>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .sleepcall my wife 💕 | 01:23:45\n' +
+                        '> durasi boleh gak diisi (diacak) · formatnya jj:mm:dd atau mm:dd'),
+                    tiktokqc: caraPakai('.tiktokqc <teks>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .tiktokqc hai guys\n' +
+                        '> tanpa foto = foto profil WA kamu'),
+                }[cmdLayar];
+                const dua = (n) => String(n).padStart(2, '0');
+                let nama = namaWA, teks = '', durasi = '';
+                if (cmdLayar === 'sleepcall') {
+                    nama = bagi >= 0 ? kiri : kanan;
+                    durasi = bagi >= 0 ? kanan : '';
+                    if (!nama) { await balas(bantuan); return; }
+                    if (durasi && !/^\d{1,2}:[0-5]\d(:[0-5]\d)?$/.test(durasi)) { await balas('❌ Format durasinya jj:mm:dd atau mm:dd, contoh 01:23:45'); return; }
+                    if (!durasi) durasi = `${dua(1 + Math.floor(Math.random() * 59))}:${dua(Math.floor(Math.random() * 60))}`;
+                } else if (cmdLayar === 'igstory') {
+                    nama = kiri || namaWA;
+                    teks = kanan;
+                } else teks = isi;
+                if (cmdLayar !== 'sleepcall' && !teks) { await balas(bantuan); return; }
+                const maksNama = cmdLayar === 'sleepcall' ? SLC.NAMA_MAKS : IGS.NAMA_MAKS;
+                const maksTeks = cmdLayar === 'tiktokqc' ? TQC.TEKS_MAKS : IGS.TEKS_MAKS;
+                if ([...nama].length > maksNama) { await balas(`❌ Namanya kepanjangan, maksimal ${maksNama} huruf.`); return; }
+                if ([...teks].length > maksTeks) { await balas(`❌ Teksnya kepanjangan (${[...teks].length} huruf), maksimal ${maksTeks}.`); return; }
+                const cdL = cooldown(senderNum, cmdLayar, CD.layar);
+                if (cdL) { await balas(tunggu(cdL)); return; }
+
+                let foto = null;
+                const out = tmp('jpg');
+                try {
+                    foto = await fotoLayar();
+                    if (cmdLayar === 'igstory') {
+                        await bikinIgStory({ foto, nama, teks, jam: 1 + Math.floor(Math.random() * 23), out });
+                        await kirimGambar(out, `📸 *IG Story* · ${nama}`);
+                    } else if (cmdLayar === 'sleepcall') {
+                        await bikinSleepcall({ foto, nama, durasi, out });
+                        await kirimGambar(out, `📞 *Sleepcall* · ${nama} · ${durasi}`);
+                    } else {
+                        await bikinTiktokQc({ foto, nama, teks, out });
+                        await kirimGambar(out, '💬 *TikTok QC*');
+                    }
+                } catch (e) { clean(out); await balas(gagal(e, 'bikin gambarnya')); }
                 finally { clean(foto); }
                 return;
             }

@@ -1,0 +1,7 @@
+Emoji di folder emoji/ (dan yang ikut tergambar di reaksi.png) dari Twemoji
+(https://github.com/jdecked/twemoji), (c) Twitter, Inc dan kontributor lain,
+lisensi CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+
+igstory.png, sleepcall.png, tiktokqc.png, reaksi.png dibikin dari
+buat_template.py (ikon & pola latar digambar sendiri; font Inter, lisensi
+SIL OFL 1.1, lihat ../fonts/OFL-Inter.txt).
