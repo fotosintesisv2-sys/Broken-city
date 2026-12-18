@@ -585,16 +585,40 @@ const GAME_STATIS  = {
 };
 const RICH_BOT_JID   = env('RICH_BOT_JID') || '867051314767696@bot';   // nilai bawaan dari GamesWhats (kosong di .env = pakai ini)
 
-async function kirimGameHtml(sock, jid, html, judul, trustedSources = []) {
+// opsi.url      : alamat https yang dijadiin "asal" (origin) halaman di kartu. Tanpa ini
+//                 kartu jalan di origin null. Format dari fork Baileys Yudzxml (htmlSection
+//                 `url`); katanya bikin WebSocket/fetch jalan — masih dites lewat .tesgame 3/4.
+// opsi.embedded : HTML ditaruh di embedded_screens (lembar bawah), bukan langsung di kartu;
+//                 opsi.layar = judul lembarnya.
+async function kirimGameHtml(sock, jid, html, judul, trustedSources = [], opsi = {}) {
     if (!sock.user?.id) throw new Error('bot belum login');
+    const { url, embedded = false, layar = 'Game' } = opsi;
     const responseId = `game-${Date.now()}-${randomBytes(4).toString('hex')}`;
-    const data = Buffer.from(JSON.stringify({
-        response_id: responseId,
-        sections: [{ view_model: {
-            primitive: { __typename: 'GenAIaeacdsnwHtmlPrimitive', payload: html, trusted_sources: trustedSources },
+    const bagianHtml = {
+        ...(url || embedded ? { __typename: 'GenAIUnifiedResponseSection' } : {}),
+        view_model: {
+            primitive: { __typename: 'GenAIaeacdsnwHtmlPrimitive', payload: html, ...(url ? { url } : {}), trusted_sources: trustedSources },
             __typename: 'GenAISingleLayoutViewModel',
-        } }],
-    }), 'utf8').toString('base64');
+        },
+    };
+    const isi = embedded
+        ? {
+            sections: [{ view_model: {
+                primitive: { text: judul, __typename: 'GenAIMarkdownTextUXPrimitive' },
+                __typename: 'GenAISingleLayoutViewModel',
+            } }],
+            embedded_screens: [{
+                id: randomUUID(),
+                title: layar,
+                content: [{
+                    __typename: 'FOAIDNixelButtonSheets',
+                    tabs: [{ id: 'tab_0', tab_header: layar, sections: [bagianHtml], step_entries: [] }],
+                    step_entries: [],
+                }],
+            }],
+        }
+        : { sections: [bagianHtml] };
+    const data = Buffer.from(JSON.stringify({ response_id: responseId, ...isi }), 'utf8').toString('base64');
     const msg = generateWAMessageFromContent(jid, {
         messageContextInfo: {
             deviceListMetadata: {},
@@ -7686,19 +7710,25 @@ async function startBot() {
                 } catch (e) { console.warn('[game] tombol gagal, kirim teks:', e?.message); await balas(teks); }
                 return;
             }
-            // .tesgame 1 / 2 — kartu tes yang sama, tapi kolom trusted_sources diisi alamat relay.
-            // Format kolom itu gak terdokumentasi; ini nyoba 2 tebakan (pakai skema / domain doang)
-            // buat liat apa WA ngebuka aturan keamanan kartu buat alamat itu.
-            const tesTrusted = /^\.tesgame\s+([12])$/.exec(lower);
+            // .tesgame 1-4 — kartu tes yang sama dengan pengaturan kartu beda-beda.
+            // Format kartu gak terdokumentasi resmi; tiap nomor nyoba satu tebakan:
+            //  1/2 = trusted_sources diisi (pakai skema / domain doang) → di HP: tetep diblokir
+            //  3   = + url https (origin halaman), bentuk dari fork Baileys Yudzxml
+            //  4   = sama kayak 3, tapi HTML-nya di lembar bawah (embedded_screens)
+            const tesTrusted = /^\.tesgame\s+([1-4])$/.exec(lower);
             if (tesTrusted) {
                 const cdG = cooldown(senderNum, 'game', CD.game);
                 if (cdG) { await balas(tunggu(cdG)); return; }
-                const sumber = tesTrusted[1] === '1'
+                const no = tesTrusted[1];
+                const sumber = no === '1'
                     ? ['https://ntfy.sh', 'wss://ntfy.sh', 'https://www.google.com']
                     : ['ntfy.sh', 'www.google.com'];
+                const opsi = no === '3' ? { url: 'https://ntfy.sh' }
+                    : no === '4' ? { url: 'https://ntfy.sh', embedded: true, layar: 'Tes koneksi' } : {};
+                const ket = `trusted_sources: ${sumber.join(', ')}` + (opsi.url ? ` · url: ${opsi.url}` : '') + (opsi.embedded ? ' · lembar bawah' : '');
                 try {
                     const html = fs.readFileSync(path.join(GAME_DIR, 'tes-koneksi.html'), 'utf8');
-                    await kirimGameHtml(sock, jidChat, html, `🔌 Tes koneksi #${tesTrusted[1]} · trusted_sources: ${sumber.join(', ')}`, sumber);
+                    await kirimGameHtml(sock, jidChat, html, `🔌 Tes koneksi #${no} · ${ket}`, sumber, opsi);
                 } catch (e) { console.warn('🎮 [game] gagal kirim tes:', e?.stack || e); await balas(gagal(e, 'kirim kartu tes')); }
                 return;
             }
