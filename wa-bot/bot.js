@@ -1059,7 +1059,7 @@ const ML = {
     BANNER_W: 460, BANNER_Y: 330, BANNER_ASLI: [484, 1264],
     PING_Y: 392, PING_PX: 34, PING_WARNA: '0x4fe05c',
     BINGKAI_W: 330, BINGKAI_Y: 455, BINGKAI_ASLI: 646,
-    FOTO: [145, 200, 357, 345],                    // kotak foto di bingkai (ukuran asli): x, y, w, h
+    FOTO: [122, 110, 404, 441],                    // kotak foto = kotak lubang bingkai (ukuran asli, x 124–523 y 112–548) + 2px
     BENDERA: '🇮🇩', BENDERA_PX: 64, BENDERA_X: 22, BENDERA_Y: 40,   // dari pojok kiri atas bingkai
     PLAT_Y: 790, PLAT_H: 70, PLAT_ASLI_H: 79, PLAT_W: [198, 258, 270, 371, 432, 531, 584],   // lebar asli plat1..7 (urut)
     PLAT_FILE: [1, 2, 3, 4, 5, 7, 6],              // nomor file sesuai urutan PLAT_W
