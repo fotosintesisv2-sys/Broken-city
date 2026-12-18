@@ -1065,9 +1065,12 @@ const ML = {
     PLAT_FILE: [1, 2, 3, 4, 5, 7, 6],              // nomor file sesuai urutan PLAT_W
     PLAT_TEKS_KIRI: 100, PLAT_TEKS_KANAN: 28, NAMA_PX: 34, PLAT_MAX_W: 470,
     LAMBANG_W: 270, LAMBANG_Y: 875, LAMBANG_ASLI: [621, 742],
+    RANK: 'Mythical Immortal', RANK_Y: 1236, RANK_PX: 38, RANK_WARNA: '0xf7d98f',
+    BINTANG_Y: 1292, BINTANG_PX: 38,
+    BAYANG: '0x2a1606',
     NAMA_MAKS: 20,
 };
-async function bikinMlRank({ foto, nama, ping, out }) {
+async function bikinMlRank({ foto, nama, ping, bintang, out }) {
     nama = nama.normalize('NFKC');   // huruf hias (𝓐𝓴𝓪…) → huruf biasa; yang gak ada di font jadi kotak
     const kB = ML.BANNER_W / ML.BANNER_ASLI[0], bh = Math.round(ML.BANNER_ASLI[1] * kB);
     const kF = ML.BINGKAI_W / ML.BINGKAI_ASLI, fx = ML.KOL_X - ML.BINGKAI_W / 2;
@@ -1084,6 +1087,10 @@ async function bikinMlRank({ foto, nama, ping, out }) {
         warna: 'white', maksW: ruang(ip), rata: 'kiri' });
     for (const [d, warna] of [[2, '0x0a1f0c'], [0, ML.PING_WARNA]])   // bayangan gelap biar kebaca di atas emas
         await opsSebaris(ops, `${ping}ms`, { font: FONT_INTER_B, px: ML.PING_PX, x: ML.KOL_X + d, y: ML.PING_Y + d, warna });
+    for (const [d, warna, warnaB] of [[3, ML.BAYANG, ML.BAYANG], [0, ML.RANK_WARNA, 'white']]) {   // nama rank & bintang di bawah lambang
+        await opsSebaris(ops, ML.RANK, { font: FONT_INTER_B, px: ML.RANK_PX, x: ML.KOL_X + d, y: ML.RANK_Y + d, warna, maksW: ML.BANNER_W - 40 });
+        await opsSebaris(ops, `★ ${bintang}`, { font: FONT_INTER_B, px: ML.BINTANG_PX, x: ML.KOL_X + d, y: ML.BINTANG_Y + d, warna: warnaB });
+    }
     ops.push({ emoji: ML.BENDERA, x: fx + ML.BENDERA_X, y: ML.BINGKAI_Y + ML.BENDERA_Y, size: ML.BENDERA_PX });
     const [fX, fY, fW, fH] = ML.FOTO.map(v => Math.round(v * kF));
     const kv = kanvasFF(ML.W, ML.H, 'black');
@@ -6387,7 +6394,7 @@ const MENU_SECTIONS = [
         ['.sleepcall <nama>|<durasi>|<jam>', 'Gambar layar telepon WA lagi nyambung'],
         ['.tiktokqc <teks>', 'Gambar chat TikTok yang lagi ditekan lama'],
         ['.waiphone <teks>', 'Gambar chat WA iPhone yang lagi ditekan lama'],
-        ['.mlrank <nickname>', 'Gambar lobby ML pakai banner rank Immortal'],
+        ['.mlrank <nick>|<bintang>', 'Gambar lobby ML pakai banner rank Immortal'],
         ['.toanime',         'Efek kartun'],
         ['.getpp @user',     'Ambil foto profil orang'],
         ['.qr <teks>',       'Bikin QR code'],
@@ -10114,11 +10121,11 @@ async function startBot() {
                         '> tanpa foto = foto profil WA kamu'),
                     waiphone: caraPakai('.waiphone <teks>', 'Contoh: .waiphone km g kangen aku\n' +
                         '> jamnya ikut jam sekarang (WIB)'),
-                    mlrank: caraPakai('.mlrank <nickname>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .mlrank Lemon\n' +
-                        '> tanpa nickname = nama WA kamu'),
+                    mlrank: caraPakai('.mlrank <nickname> | <bintang>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .mlrank Lemon | 250\n' +
+                        '> tanpa nickname = nama WA kamu · bintang boleh gak diisi (diacak)'),
                 }[cmdLayar];
                 const dua = (n) => String(n).padStart(2, '0');
-                let nama = namaWA, teks = '', durasi = '', jamHp = '';
+                let nama = namaWA, teks = '', durasi = '', jamHp = '', bintang = 0;
                 if (cmdLayar === 'sleepcall') {
                     nama = bagi >= 0 ? kiri : kanan;
                     const [d0 = '', j0 = ''] = bagi >= 0 ? kanan.split('|').map(x => x.trim()) : [];
@@ -10132,7 +10139,10 @@ async function startBot() {
                     nama = kiri || namaWA;
                     teks = kanan;
                 } else if (cmdLayar === 'mlrank') {
-                    nama = isi || namaWA;
+                    nama = (bagi >= 0 ? kiri : isi) || namaWA;
+                    const b = bagi >= 0 ? kanan : '';
+                    if (b && !/^\d{1,4}$/.test(b)) { await balas('❌ Bintangnya angka aja, 0 sampai 9999. Contoh: .mlrank Lemon | 250'); return; }
+                    bintang = b ? Number(b) : 100 + Math.floor(Math.random() * 400);
                 } else teks = isi;
                 if (!['sleepcall', 'mlrank'].includes(cmdLayar) && !teks) { await balas(bantuan); return; }
                 const maksNama = { sleepcall: SLC.NAMA_MAKS, mlrank: ML.NAMA_MAKS }[cmdLayar] || IGS.NAMA_MAKS;
@@ -10155,8 +10165,8 @@ async function startBot() {
                         await bikinIgStory({ foto, nama, teks, jam: 1 + Math.floor(Math.random() * 23), out });
                         await kirimGambar(out, `📸 *IG Story* · ${nama}`);
                     } else if (cmdLayar === 'mlrank') {
-                        await bikinMlRank({ foto, nama, ping: 10 + Math.floor(Math.random() * 70), out });
-                        await kirimGambar(out, `🏆 *Lobby ML* · ${nama}`);
+                        await bikinMlRank({ foto, nama, bintang, ping: 10 + Math.floor(Math.random() * 70), out });
+                        await kirimGambar(out, `🏆 *Lobby ML* · ${nama} · ★${bintang}`);
                     } else if (cmdLayar === 'sleepcall') {
                         await bikinSleepcall({ foto, nama, durasi, jam: jamHp, out });
                         await kirimGambar(out, `📞 *Sleepcall* · ${nama} · ${durasi}`);
