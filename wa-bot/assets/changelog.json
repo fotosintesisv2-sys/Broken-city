@@ -1,5 +1,7 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "🏆 .mlrank nickname: gambar lobby ML dengan banner rank Immortal (foto, nickname, ping, bendera). Gambar ML-nya cuma ada di HP bot, gak ikut repo",
+    "📞 .sleepcall nama | durasi | jam: jam di status bar atas sekarang bisa diatur (contoh 11:23), kosong = jam sekarang",
     "📱 .waiphone teks: gambar chat WhatsApp iPhone yang lagi ditekan lama (bar emoji + menu), jamnya ikut jam sekarang",
     "📞 .sleepcall: latarnya sekarang screenshot telepon WA asli (font Roboto kayak di HP), tinggal ganti nama, foto & durasi",
     "📸 .igstory nama | teks, 📞 .sleepcall nama | durasi, 💬 .tiktokqc teks: gambar layar story IG, telepon WA, dan chat TikTok buat lucu-lucuan",

@@ -1,5 +1,5 @@
 # Bikin assets/layar/sleepcall.jpg dari screenshot telepon WA (1080x2340) yang
-# dikirim owner: nama, baris "End-to-end encrypted", dan foto profilnya dihapus,
+# dikirim owner: jam status bar, nama, baris "End-to-end encrypted", dan foto profilnya dihapus,
 # bekasnya ditambal potongan doodle dari bagian lain yang pinggirannya paling
 # cocok (SSD di cincin pinggir). Nama, durasi, foto baru digambar bot.js (SLC).
 # Screenshot sumbernya gak ikut di repo.
@@ -42,6 +42,8 @@ def tambal(x0, y0, x1, y1, topeng=None, cincin=8, area=((0, 230, 1080, 700), (0,
     reg[besar] = patch[besar]
     print('tambal', (x0, y0, x1, y1), 'dari', (sx, sy), 'skor', round(d / ring.sum(), 1))
 
+# jam di status bar (tinta x 69–122, y 50–68) — digambar ulang bot.js (SLC.JAM_*)
+tambal(63, 44, 128, 74, area=((0, 230, 1080, 700), (0, 1250, 1080, 1700)))
 # nama + e2e
 tambal(392, 118, 688, 200)
 # foto: lingkaran d≈359 di (360,839) → topeng lingkaran d 368

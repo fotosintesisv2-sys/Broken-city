@@ -927,9 +927,28 @@ const SLC = {
     NAMA_Y: 140, NAMA_PX: 30, NAMA_MAX: 760,      // tengah huruf nama (asli: huruf 129–151)
     DUR_Y: 177, DUR_PX: 25,                        // ganti baris "End-to-end encrypted" (164–190)
     AV: 360, AV_X: 360, AV_Y: 839,                 // foto bulat asli: (360,839), d ±359
+    JAM_KANAN: 122, JAM_Y: 60, JAM_PX: 26,         // jam status bar rata kanan (asli "7:38": tinta x 69–122, y 50–68)
     NAMA_MAKS: 30,
 };
-async function bikinSleepcall({ foto, nama, durasi, out }) {
+/**
+ * Jam status bar HP (12 jam tanpa AM/PM, kayak screenshot aslinya), mis. "11:23".
+ * teks kosong = jam sekarang WIB. Terima "23:15", "11.23", "11:23 pm", "10:09".
+ * @returns {string|null} null kalau formatnya salah
+ */
+function jamStatusBar(teks) {
+    let j, m;
+    if (!teks) {
+        const d = new Date(Date.now() + 7 * 3600e3);
+        [j, m] = [d.getUTCHours(), d.getUTCMinutes()];
+    } else {
+        const c = String(teks).trim().match(/^(\d{1,2})[:.](\d{2})\s*([ap])?\.?\s*m?\.?$/i);
+        if (!c) return null;
+        [j, m] = [Number(c[1]), Number(c[2])];
+        if (m > 59 || j > 23 || (c[3] && (j < 1 || j > 12))) return null;
+    }
+    return `${j % 12 || 12}:${String(m).padStart(2, '0')}`;
+}
+async function bikinSleepcall({ foto, nama, durasi, jam, out }) {
     const tpl = LAYAR_FILE('sleepcall.jpg');
     // Roboto belum ke-download? pakai Inter biar tetap jadi (cuma sedikit lebih lebar)
     const robot = fs.existsSync(FONT_ROBOTO_M) && fs.existsSync(FONT_ROBOTO);
@@ -938,6 +957,9 @@ async function bikinSleepcall({ foto, nama, durasi, out }) {
         opsSebaris(ops, nama, { font: robot ? FONT_ROBOTO_M : FONT_INTER_B, px: SLC.NAMA_PX, x: SLC.W / 2, y: SLC.NAMA_Y, warna: 'white', maksW: SLC.NAMA_MAX }),
         opsSebaris(ops, durasi, { font: robot ? FONT_ROBOTO : FONT_INTER, px: SLC.DUR_PX, x: SLC.W / 2, y: SLC.DUR_Y, warna: '0x8f9498' }),
     ]);
+    const fJam = FONT_INTER_B;   // jam status bar lebih tebal dari Roboto Medium, Inter SemiBold paling mirip
+    const lebarJam = (await ignUkur(jam, fJam, SLC.JAM_PX)).w;
+    await opsSebaris(ops, jam, { font: fJam, px: SLC.JAM_PX, x: SLC.JAM_KANAN - lebarJam, y: SLC.JAM_Y, warna: 'white', rata: 'kiri' });
     const kv = kanvasFF(SLC.W, SLC.H, '0x0b141a');
     try {
         kv.gambar(tpl);
@@ -1016,6 +1038,67 @@ async function bikinWaIphone({ teks, jam, out }) {
         kv.gambar(tpl);
         kv.gambar(reaksi, WAI.REAKSI_X, by - WAI.REAKSI_ATAS);
         kv.lapis(kv.tumpul(bw, bh, WAI.BUB_R, WAI.BUB_WARNA), WAI.BUB_X, by);
+        await kv.tulis(ops);
+        return await kv.simpan(out);
+    } finally { kv.bersih(); }
+}
+
+// .mlrank — lobby game dengan banner rank (buat lucu-lucuan / bahan video JJ).
+// Gambar-gambarnya kiriman owner (screenshot lobby + aset banner, bingkai, plat
+// nama, lambang rank) dan SENGAJA gak ikut repo (assets/ml/ ada di .gitignore):
+// owner nyalin sendiri ke HP. Bot cuma numpuk foto, nickname, & bintang di atasnya.
+const ML_DIR = path.join(__dirname, 'assets', 'ml');
+const ML_FILE = (nama) => {
+    const p = path.join(ML_DIR, nama);
+    if (!fs.existsSync(p)) throw new Error(`gambar assets/ml/${nama} belum dipasang di HP bot`);
+    return p;
+};
+const ML = {
+    W: 1671, H: 2212,
+    KOL_X: 835,                                    // tengah kolom pemain yang tengah
+    BANNER_W: 460, BANNER_Y: 330, BANNER_ASLI: [484, 1264],
+    PING_Y: 392, PING_PX: 34, PING_WARNA: '0x4fe05c',
+    BINGKAI_W: 330, BINGKAI_Y: 455, BINGKAI_ASLI: 646,
+    FOTO: [145, 200, 357, 345],                    // kotak foto di bingkai (ukuran asli): x, y, w, h
+    BENDERA: '🇮🇩', BENDERA_PX: 64, BENDERA_X: 22, BENDERA_Y: 40,   // dari pojok kiri atas bingkai
+    PLAT_Y: 790, PLAT_H: 70, PLAT_ASLI_H: 79, PLAT_W: [198, 258, 270, 371, 432, 531, 584],   // lebar asli plat1..7 (urut)
+    PLAT_FILE: [1, 2, 3, 4, 5, 7, 6],              // nomor file sesuai urutan PLAT_W
+    PLAT_TEKS_KIRI: 100, PLAT_TEKS_KANAN: 28, NAMA_PX: 34, PLAT_MAX_W: 470,
+    LAMBANG_W: 270, LAMBANG_Y: 875, LAMBANG_ASLI: [621, 742],
+    NAMA_MAKS: 20,
+};
+async function bikinMlRank({ foto, nama, ping, out }) {
+    nama = nama.normalize('NFKC');   // huruf hias (𝓐𝓴𝓪…) → huruf biasa; yang gak ada di font jadi kotak
+    const kB = ML.BANNER_W / ML.BANNER_ASLI[0], bh = Math.round(ML.BANNER_ASLI[1] * kB);
+    const kF = ML.BINGKAI_W / ML.BINGKAI_ASLI, fx = ML.KOL_X - ML.BINGKAI_W / 2;
+    const kL = ML.LAMBANG_W / ML.LAMBANG_ASLI[0], lh = Math.round(ML.LAMBANG_ASLI[1] * kL);
+    const kP = ML.PLAT_H / ML.PLAT_ASLI_H;
+    const N = await ignUkur(nama, FONT_INTER_B, ML.NAMA_PX);
+    // plat terkecil yang muat nickname-nya (gak ada yang muat: plat terpanjang yang masih selebar banner + tulisan dikecilin)
+    const muat = ML.PLAT_W.map((w, i) => i).filter(i => ML.PLAT_W[i] * kP <= ML.PLAT_MAX_W);
+    const ruang = (i) => (ML.PLAT_W[i] - ML.PLAT_TEKS_KIRI - ML.PLAT_TEKS_KANAN) * kP;
+    const ip = muat.find(i => ruang(i) >= N.w) ?? muat[muat.length - 1];
+    const pw = Math.round(ML.PLAT_W[ip] * kP), px = ML.KOL_X - pw / 2;
+    const ops = [];
+    await opsSebaris(ops, nama, { font: FONT_INTER_B, px: ML.NAMA_PX, x: px + ML.PLAT_TEKS_KIRI * kP, y: ML.PLAT_Y + ML.PLAT_H / 2,
+        warna: 'white', maksW: ruang(ip), rata: 'kiri' });
+    for (const [d, warna] of [[2, '0x0a1f0c'], [0, ML.PING_WARNA]])   // bayangan gelap biar kebaca di atas emas
+        await opsSebaris(ops, `${ping}ms`, { font: FONT_INTER_B, px: ML.PING_PX, x: ML.KOL_X + d, y: ML.PING_Y + d, warna });
+    ops.push({ emoji: ML.BENDERA, x: fx + ML.BENDERA_X, y: ML.BINGKAI_Y + ML.BENDERA_Y, size: ML.BENDERA_PX });
+    const [fX, fY, fW, fH] = ML.FOTO.map(v => Math.round(v * kF));
+    const kv = kanvasFF(ML.W, ML.H, 'black');
+    try {
+        kv.gambar(ML_FILE('lobby.jpg'));
+        kv.lapis(`[${kv.input(ML_FILE('banner.png'))}:v]scale=${ML.BANNER_W}:${bh}`, ML.KOL_X - ML.BANNER_W / 2, ML.BANNER_Y);
+        if (foto) kv.lapis(`[${kv.input(foto)}:v]scale=${fW}:${fH}:force_original_aspect_ratio=increase,crop=${fW}:${fH},setsar=1`, fx + fX, ML.BINGKAI_Y + fY);
+        else {
+            const awal = ([...nama].find(c => /[A-Za-z0-9]/.test(c)) || '?').toUpperCase();
+            kv.lapis(`color=c=0x1d2a4a:s=${fW}x${fH}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(kv.teksFile(awal))}:` +
+                `fontsize=${Math.round(fH * 0.5)}:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2`, fx + fX, ML.BINGKAI_Y + fY);
+        }
+        kv.lapis(`[${kv.input(ML_FILE('bingkai.png'))}:v]scale=${ML.BINGKAI_W}:-1`, fx, ML.BINGKAI_Y);
+        kv.lapis(`[${kv.input(ML_FILE(`plat${ML.PLAT_FILE[ip]}.png`))}:v]scale=${pw}:${ML.PLAT_H}`, px, ML.PLAT_Y);
+        kv.lapis(`[${kv.input(ML_FILE('lambang.png'))}:v]scale=${ML.LAMBANG_W}:${lh}`, ML.KOL_X - ML.LAMBANG_W / 2, ML.LAMBANG_Y);
         await kv.tulis(ops);
         return await kv.simpan(out);
     } finally { kv.bersih(); }
@@ -6105,7 +6188,7 @@ const CD = {
     storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
     react:       10,  // .react — sampai 20 pesan stiker sekali jalan
     ignotes:     10,  // .ignotes — 1 render ffmpeg ±1 dtk
-    layar:       10,  // .igstory / .sleepcall / .tiktokqc / .waiphone — 1 render ffmpeg (cooldown per command)
+    layar:       10,  // .igstory / .sleepcall / .tiktokqc / .waiphone / .mlrank — 1 render ffmpeg (cooldown per command)
 };
 
 // ============================================================
@@ -6301,9 +6384,10 @@ const MENU_SECTIONS = [
         ['.teks <teks>',     'Tempel tulisan di foto/video'],
         ['.ignotes <nama>|<pesan>', 'Gambar balasan notes ala IG (foto = foto profilnya)'],
         ['.igstory <nama>|<teks>', 'Gambar story IG (foto = foto profilnya)'],
-        ['.sleepcall <nama>|<durasi>', 'Gambar layar telepon WA lagi nyambung'],
+        ['.sleepcall <nama>|<durasi>|<jam>', 'Gambar layar telepon WA lagi nyambung'],
         ['.tiktokqc <teks>', 'Gambar chat TikTok yang lagi ditekan lama'],
         ['.waiphone <teks>', 'Gambar chat WA iPhone yang lagi ditekan lama'],
+        ['.mlrank <nickname>', 'Gambar lobby ML pakai banner rank Immortal'],
         ['.toanime',         'Efek kartun'],
         ['.getpp @user',     'Ambil foto profil orang'],
         ['.qr <teks>',       'Bikin QR code'],
@@ -10013,7 +10097,7 @@ async function startBot() {
             // Gambar layar tiruan buat lucu-lucuan (story IG, telepon WA, chat TikTok /
             // WA iPhone ditekan lama). Foto profil sama kayak .ignotes (fotoLayar);
             // .waiphone gak ada foto profilnya.
-            const cmdLayar = (lower.match(/^\.(igstory|sleepcall|tiktokqc|waiphone)(?=\s|$)/) || capLow.match(/^\.(igstory|sleepcall|tiktokqc|waiphone)(?=\s|$)/) || [])[1];
+            const cmdLayar = (lower.match(/^\.(igstory|sleepcall|tiktokqc|waiphone|mlrank)(?=\s|$)/) || capLow.match(/^\.(igstory|sleepcall|tiktokqc|waiphone|mlrank)(?=\s|$)/) || [])[1];
             if (cmdLayar) {
                 const rawCmd = lower.startsWith(`.${cmdLayar}`) ? text : capRaw;
                 const isi = rawCmd.slice(cmdLayar.length + 1).replace(/\s+/g, ' ').trim();
@@ -10024,27 +10108,34 @@ async function startBot() {
                 const bantuan = {
                     igstory: caraPakai('.igstory <nama> | <teks>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .igstory novice | when yah\n' +
                         '> tanpa foto = foto profil WA kamu · tanpa "|" = nama WA kamu'),
-                    sleepcall: caraPakai('.sleepcall <nama> | <durasi>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .sleepcall my wife 💕 | 01:23:45\n' +
-                        '> durasi boleh gak diisi (diacak) · formatnya jj:mm:dd atau mm:dd'),
+                    sleepcall: caraPakai('.sleepcall <nama> | <durasi> | <jam>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .sleepcall my wife 💕 | 01:23:45 | 11:23\n' +
+                        '> durasi & jam boleh gak diisi (durasi diacak, jam = jam sekarang) · durasi jj:mm:dd atau mm:dd'),
                     tiktokqc: caraPakai('.tiktokqc <teks>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .tiktokqc hai guys\n' +
                         '> tanpa foto = foto profil WA kamu'),
                     waiphone: caraPakai('.waiphone <teks>', 'Contoh: .waiphone km g kangen aku\n' +
                         '> jamnya ikut jam sekarang (WIB)'),
+                    mlrank: caraPakai('.mlrank <nickname>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .mlrank Lemon\n' +
+                        '> tanpa nickname = nama WA kamu'),
                 }[cmdLayar];
                 const dua = (n) => String(n).padStart(2, '0');
-                let nama = namaWA, teks = '', durasi = '';
+                let nama = namaWA, teks = '', durasi = '', jamHp = '';
                 if (cmdLayar === 'sleepcall') {
                     nama = bagi >= 0 ? kiri : kanan;
-                    durasi = bagi >= 0 ? kanan : '';
+                    const [d0 = '', j0 = ''] = bagi >= 0 ? kanan.split('|').map(x => x.trim()) : [];
+                    durasi = d0;
+                    jamHp = jamStatusBar(j0);
                     if (!nama) { await balas(bantuan); return; }
+                    if (!jamHp) { await balas('❌ Format jamnya jj:mm, contoh 11:23, 23:23, atau 10:09 pm'); return; }
                     if (durasi && !/^\d{1,2}:[0-5]\d(:[0-5]\d)?$/.test(durasi)) { await balas('❌ Format durasinya jj:mm:dd atau mm:dd, contoh 01:23:45'); return; }
                     if (!durasi) durasi = `${dua(1 + Math.floor(Math.random() * 59))}:${dua(Math.floor(Math.random() * 60))}`;
                 } else if (cmdLayar === 'igstory') {
                     nama = kiri || namaWA;
                     teks = kanan;
+                } else if (cmdLayar === 'mlrank') {
+                    nama = isi || namaWA;
                 } else teks = isi;
-                if (cmdLayar !== 'sleepcall' && !teks) { await balas(bantuan); return; }
-                const maksNama = cmdLayar === 'sleepcall' ? SLC.NAMA_MAKS : IGS.NAMA_MAKS;
+                if (!['sleepcall', 'mlrank'].includes(cmdLayar) && !teks) { await balas(bantuan); return; }
+                const maksNama = { sleepcall: SLC.NAMA_MAKS, mlrank: ML.NAMA_MAKS }[cmdLayar] || IGS.NAMA_MAKS;
                 const maksTeks = { tiktokqc: TQC.TEKS_MAKS, waiphone: WAI.TEKS_MAKS }[cmdLayar] || IGS.TEKS_MAKS;
                 if ([...nama].length > maksNama) { await balas(`❌ Namanya kepanjangan, maksimal ${maksNama} huruf.`); return; }
                 if ([...teks].length > maksTeks) { await balas(`❌ Teksnya kepanjangan (${[...teks].length} huruf), maksimal ${maksTeks}.`); return; }
@@ -10063,8 +10154,11 @@ async function startBot() {
                     if (cmdLayar === 'igstory') {
                         await bikinIgStory({ foto, nama, teks, jam: 1 + Math.floor(Math.random() * 23), out });
                         await kirimGambar(out, `📸 *IG Story* · ${nama}`);
+                    } else if (cmdLayar === 'mlrank') {
+                        await bikinMlRank({ foto, nama, ping: 10 + Math.floor(Math.random() * 70), out });
+                        await kirimGambar(out, `🏆 *Lobby ML* · ${nama}`);
                     } else if (cmdLayar === 'sleepcall') {
-                        await bikinSleepcall({ foto, nama, durasi, out });
+                        await bikinSleepcall({ foto, nama, durasi, jam: jamHp, out });
                         await kirimGambar(out, `📞 *Sleepcall* · ${nama} · ${durasi}`);
                     } else {
                         await bikinTiktokQc({ foto, nama, teks, out });
