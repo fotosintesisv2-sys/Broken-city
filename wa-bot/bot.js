@@ -669,10 +669,12 @@ const HUB_KARTU_PORT   = parseInt(env('HUB_KARTU_PORT') || '0', 10) || 0;
 const HUB_KARTU_ALAMAT = env('HUB_KARTU_ALAMAT') || '';
 const HUB_KARTU_BIND   = env('HUB_KARTU_BIND') || '127.0.0.1';
 let hubKartu = null;
+let hubKartuGagal = '';                      // alasan hub gak nyala (ditampilin di .tesgame hub)
 let _sockCatur = null;                       // socket WA terakhir (buat ngumumin hasil dari hub)
 const hubNyala = () => !!hubKartu?.aktif;
 function mulaiHubKartu() {
-    if (hubKartu || !HUB_KARTU_PORT || !HUB_KARTU_ALAMAT) return;
+    if (hubKartu) return;
+    if (!HUB_KARTU_PORT || !HUB_KARTU_ALAMAT) { hubKartuGagal = 'HUB_KARTU_PORT / HUB_KARTU_ALAMAT di .env masih kosong'; return; }
     try {
         const { KartuHub } = require('./kartu-hub');
         const h = new KartuHub({ port: HUB_KARTU_PORT, bind: HUB_KARTU_BIND, publik: HUB_KARTU_ALAMAT,
@@ -680,8 +682,9 @@ function mulaiHubKartu() {
         h.onPesan(pesanHubCatur);
         h.onTutup(tutupHubCatur);
         h.mulai();
-        hubKartu = h;
+        hubKartu = h; hubKartuGagal = '';
     } catch (e) {
+        hubKartuGagal = String(e?.message || e).slice(0, 200);
         console.warn('🛰 [hub] gak bisa nyala, catur lawan orang pakai link dulu:', e?.message,
             /node-datachannel/.test(String(e?.message)) ? '→ jalanin: npm i node-datachannel' : '');
     }
@@ -7841,7 +7844,7 @@ async function startBot() {
             // .tesgame hub — kartu yang nyambung ke hub kartu (WebRTC lewat tunnel) & ngukur kecepatannya.
             if (lower === '.tesgame hub') {
                 if (!hubNyala()) {
-                    await balas('🛰 Hub kartu belum nyala. Isi HUB_KARTU_PORT & HUB_KARTU_ALAMAT di .env, `npm i node-datachannel`, terus restart bot. Cek log pm2 kalau udah diisi tapi masih mati.');
+                    await balas(`🛰 Hub kartu belum nyala.\nAlasannya: ${hubKartuGagal || 'belum dicoba (bot belum nyambung ke WA)'}\n\nCek: HUB_KARTU_PORT & HUB_KARTU_ALAMAT (alamat tunnel playit, host:port) di .env, \`npm i node-datachannel\`, terus restart bot.`);
                     return;
                 }
                 const cdG = cooldown(senderNum, 'game', CD.game);
