@@ -2738,7 +2738,7 @@ function lamaMute(det) {
 //   'semua' → semua stiker bersuara dihapus
 // Yang kena: pesannya dihapus (bot harus admin), video peringatan dikirim,
 // pengirim di-mute 5 detik; kirim lagi (selama di-mute, atau ≤30 menit
-// setelahnya) → mute 10 menit. Admin grup & owner juga ikut dicek.
+// setelahnya) → mute 1 menit. Admin grup & owner juga ikut dicek.
 // Mode 'on' juga: stiker bersuara yang belum pernah dinilai dikirim ke chat
 // pribadi admin grup (+ owner). Admin reply stiker itu: .s = blokir (pesan di
 // grup dihapus + pengirimnya ditindak, ke depannya otomatis kena), .b = biarin.
@@ -2764,7 +2764,7 @@ function simpanAntiAudio() {
     } catch (e) { console.warn('[antiaudio] gagal simpan:', e.message); }
 }
 const AA_MUTE_AWAL   = 5;                // detik
-const AA_MUTE_LANJUT = 10 * 60;          // detik
+const AA_MUTE_LANJUT = 60;               // detik
 const AA_RESET_MS    = 30 * 60 * 1000;   // pelanggaran lebih lama dari ini dianggap baru lagi
 const AA_VIDEO       = path.join(__dirname, 'assets', 'media', 'flag.mp4');
 // Batas "kencang frekuensi tinggi" (volumedetect, dB). Dari tes: audio normal
@@ -2799,7 +2799,7 @@ async function ukurAudioKencang(file) {
 }
 
 /**
- * Tindak stiker yang kena anti-audio: hapus, mute (5 dtk, atau 10 menit kalau
+ * Tindak stiker yang kena anti-audio: hapus, mute (5 dtk, atau 1 menit kalau
  * ngulang), kirim video peringatan + tag pengirimnya.
  */
 async function hukumAntiAudio(sock, { msg, gid, jid, num, altNum, alasan }) {
@@ -6371,7 +6371,7 @@ async function startBot() {
             if (muteKena && isOwner && (muteKena.by !== 'antiaudio' || lower.startsWith('.'))) muteKena = null;
             if (muteKena) {
                 // Lagi di-mute 5 detik dari anti-audio tapi masih ngirim stiker bersuara
-                // → langsung naik jadi mute 10 menit (+ video peringatan lagi).
+                // → langsung naik jadi mute 1 menit (+ video peringatan lagi).
                 if (muteKena.by === 'antiaudio' && antiAudio.grup[jidChat] && audioStikerDari(mc) &&
                     muteKena.until - Date.now() < AA_MUTE_LANJUT * 1000 / 2) {
                     await hukumAntiAudio(sock, { msg, gid: jidChat, jid: rawSenderJid, num: senderNum,

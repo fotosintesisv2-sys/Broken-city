@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "💣 .antiranjau: mute kalau ngulang sekarang 1 menit (dulu 10 menit)",
     "💣 .antiranjau: kirim stiker bersuara ke chat pribadi bot terus .b = lepas blokir (.s = blokir). Stiker yang belum dinilai & dikirim lagi bikin admin diingetin",
     "💣 .antiranjau: admin & owner sekarang ikut dicek juga (perintah owner tetap jalan pas di-mute)",
     "🔎 .antiranjau: stiker bersuara baru dikirim ke chat pribadi admin buat dinilai. Reply stikernya .s = blokir, .b = biarin",
