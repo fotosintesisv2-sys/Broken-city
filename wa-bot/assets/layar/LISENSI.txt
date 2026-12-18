@@ -10,3 +10,8 @@ sleepcall.jpg dari screenshot layar telepon WhatsApp kiriman owner bot
 (nama & foto profilnya dihapus pakai buat_sleepcall.py).
 Nama & durasi di atasnya pakai font Roboto (dari paket npm roboto-fontface,
 lisensi Apache 2.0, lihat ../fonts/LICENSE-Roboto.txt).
+
+waiphone.jpg & waiphone_reaksi.png dari screenshot WhatsApp iPhone kiriman
+owner bot (bar emoji & gelembung pesannya dihapus/dipotong pakai
+buat_waiphone.py; emoji di bar ikut dari screenshot itu). Teks pesannya
+digambar bot pakai font Inter (SIL OFL 1.1, lihat ../fonts/OFL-Inter.txt).

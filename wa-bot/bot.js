@@ -646,7 +646,7 @@ const ignAcak = (arr, n) => [...arr].sort(() => Math.random() - 0.5).slice(0, n)
 /**
  * Kanvas ffmpeg: gambar disusun lapis demi lapis, dirender SEKALI jalan
  * (1 proses ffmpeg, filter_complex). Dipakai .ignotes, .igstory, .sleepcall,
- * .tiktokqc. Teks lewat drawtext + file teks (persis apa adanya), emoji
+ * .tiktokqc, .waiphone. Teks lewat drawtext + file teks (persis apa adanya), emoji
  * ditempel dari Twemoji (emoji yang sama cukup diunduh sekali).
  * Wajib panggil bersih() di finally.
  */
@@ -713,11 +713,13 @@ function kanvasFF(W, H, warna = 'white') {
 /**
  * Susun paragraf (boleh emoji): pilih ukuran terbesar dari daftar px yang muat
  * ≤ maksBaris baris selebar maksW. Kata panjang dipotong (ignPecahKata).
+ * kaliSpasi: pengali jarak antarkata (bawaan 1).
  */
-async function susunParagraf(teks, { font, px: daftarPx, maksW, maksBaris, spasi, errPanjang }) {
+async function susunParagraf(teks, { font, px: daftarPx, maksW, maksBaris, spasi, errPanjang, kaliSpasi = 1 }) {
     const kata = ignPecahKata(teks);
     const REF = daftarPx[0];
     const M = await ignUkurKata(kata.map(x => x.teks), font, REF);
+    M.space *= kaliSpasi;   // kaliSpasi > 1 = jarak antarkata lebih lega (mis. niru font iPhone)
     // jarak(i) = jarak sebelum kata ke-i kalau masih sebaris (potongan sambung: rapet).
     const jarak = (i, k) => (kata[i].sambung ? M.gap : M.space) * k;
     const bungkus = (k) => {
@@ -879,11 +881,12 @@ async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
 }
 
 // ============================================================
-//  LAYAR TIRUAN BUAT LUCU-LUCUAN (.igstory, .sleepcall, .tiktokqc)
+//  LAYAR TIRUAN BUAT LUCU-LUCUAN (.igstory, .sleepcall, .tiktokqc, .waiphone)
 // ============================================================
-// Template statisnya di assets/layar/*.png (dibikin buat_template.py, semua ikon
-// & pola latar digambar sendiri, tanpa logo aplikasinya). Angka posisi di sini
-// harus sama dengan template. Foto profil: foto yang dikirim/di-reply, kalau
+// Template statisnya di assets/layar/: igstory & tiktokqc dibikin buat_template.py
+// (ikon & pola latar digambar sendiri, tanpa logo aplikasinya); sleepcall.jpg &
+// waiphone.jpg dari screenshot kiriman owner (buat_sleepcall.py, buat_waiphone.py).
+// Angka posisi di sini harus sama dengan template. Foto profil: foto yang dikirim/di-reply, kalau
 // gak ada foto profil WA pengirim, kalau gak ada juga huruf depan nama.
 const LAYAR_DIR = path.join(__dirname, 'assets', 'layar');
 const LAYAR_FILE = (nama) => {
@@ -966,6 +969,53 @@ async function bikinTiktokQc({ foto, nama, teks, out }) {
         kv.gambar(reaksi, TQC.REAKSI_X - TQC.REAKSI_BAYANG, by - TQC.REAKSI_SELA - 156 + TQC.REAKSI_BAYANG);
         kv.lapis(kv.fotoBulat(foto, nama, TQC.AV), TQC.AV_X, by);
         kv.lapis(kv.tumpul(bw, bh, TQC.BUB_R, '0xefeff1'), TQC.BUB_X, by);
+        await kv.tulis(ops);
+        return await kv.simpan(out);
+    } finally { kv.bersih(); }
+}
+
+// .waiphone — pesan WhatsApp iPhone yang lagi ditekan lama (bar emoji di atas,
+// menu di bawah). Latar = screenshot asli kiriman owner (buat_waiphone.py):
+// bar emoji & gelembungnya dihapus, digambar ulang di sini. Menu tetap di
+// tempatnya; pesan panjang bikin gelembung + bar emoji naik ke atas.
+const WAI = {
+    W: 736, H: 1308,
+    BUB_X: 31, BUB_BAWAH: 621, BUB_R: 18, BUB_WARNA: '0x272b2a',
+    PAD_KIRI: 20, PAD_KANAN: 21, PAD_Y: 11,
+    TEKS_PX: [28, 25, 22], TEKS_MAX: 539, BARIS_MAKS: 10, SPASI: 1.3,
+    KALI_SPASI: 1.2,                         // spasi antarkata di screenshot ±12px, Inter 28px cuma ±10
+    JAM_PX: 20, JAM_SELA: 25, JAM_DARI_BAWAH: 21, JAM_TURUN: 22, JAM_WARNA: '0x9b9fa0',
+    REAKSI_X: 29, REAKSI_ATAS: 129,          // waiphone_reaksi.png: 584x109, atasnya 129px di atas gelembung
+    TEKS_MAKS: 300,
+};
+/** Jam WIB gaya iPhone 12 jam, mis. "2.01 PM" (tanpa Intl, biar aman di Node tanpa data zona waktu). */
+const jamIphone = () => {
+    const d = new Date(Date.now() + 7 * 3600e3), j = d.getUTCHours();
+    return `${j % 12 || 12}.${String(d.getUTCMinutes()).padStart(2, '0')} ${j < 12 ? 'AM' : 'PM'}`;
+};
+async function bikinWaIphone({ teks, jam, out }) {
+    const tpl = LAYAR_FILE('waiphone.jpg'), reaksi = LAYAR_FILE('waiphone_reaksi.png');
+    const [P, J] = await Promise.all([
+        susunParagraf(teks, { font: FONT_INTER, px: WAI.TEKS_PX, maksW: WAI.TEKS_MAX, maksBaris: WAI.BARIS_MAKS,
+            spasi: WAI.SPASI, kaliSpasi: WAI.KALI_SPASI }),
+        ignUkur(jam, FONT_INTER, WAI.JAM_PX),
+    ]);
+    // Jam nempel di kanan baris terakhir kalau muat; kalau gak, turun ke bawah.
+    const akhir = P.lebar[P.lebar.length - 1] + WAI.JAM_SELA + J.w;
+    const sebaris = akhir <= WAI.TEKS_MAX;
+    const isiW = Math.max(P.lebarMaks, sebaris ? akhir : J.w);
+    const bw = Math.round(isiW + WAI.PAD_KIRI + WAI.PAD_KANAN);
+    const bh = Math.round(P.tinggi + WAI.PAD_Y * 2 + (sebaris ? 0 : WAI.JAM_TURUN));
+    const by = WAI.BUB_BAWAH - bh;
+    const ops = [];
+    opsParagraf(ops, P, WAI.BUB_X + WAI.PAD_KIRI, by + WAI.PAD_Y, 'white');
+    await opsSebaris(ops, jam, { font: FONT_INTER, px: WAI.JAM_PX, x: WAI.BUB_X + bw - WAI.PAD_KANAN - J.w,
+        y: WAI.BUB_BAWAH - WAI.JAM_DARI_BAWAH, warna: WAI.JAM_WARNA, rata: 'kiri' });
+    const kv = kanvasFF(WAI.W, WAI.H, 'black');
+    try {
+        kv.gambar(tpl);
+        kv.gambar(reaksi, WAI.REAKSI_X, by - WAI.REAKSI_ATAS);
+        kv.lapis(kv.tumpul(bw, bh, WAI.BUB_R, WAI.BUB_WARNA), WAI.BUB_X, by);
         await kv.tulis(ops);
         return await kv.simpan(out);
     } finally { kv.bersih(); }
@@ -6055,7 +6105,7 @@ const CD = {
     storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
     react:       10,  // .react — sampai 20 pesan stiker sekali jalan
     ignotes:     10,  // .ignotes — 1 render ffmpeg ±1 dtk
-    layar:       10,  // .igstory / .sleepcall / .tiktokqc — 1 render ffmpeg (cooldown per command)
+    layar:       10,  // .igstory / .sleepcall / .tiktokqc / .waiphone — 1 render ffmpeg (cooldown per command)
 };
 
 // ============================================================
@@ -6253,6 +6303,7 @@ const MENU_SECTIONS = [
         ['.igstory <nama>|<teks>', 'Gambar story IG (foto = foto profilnya)'],
         ['.sleepcall <nama>|<durasi>', 'Gambar layar telepon WA lagi nyambung'],
         ['.tiktokqc <teks>', 'Gambar chat TikTok yang lagi ditekan lama'],
+        ['.waiphone <teks>', 'Gambar chat WA iPhone yang lagi ditekan lama'],
         ['.toanime',         'Efek kartun'],
         ['.getpp @user',     'Ambil foto profil orang'],
         ['.qr <teks>',       'Bikin QR code'],
@@ -9958,10 +10009,11 @@ async function startBot() {
                 return;
             }
 
-            // .igstory <nama> | <teks> · .sleepcall <nama> | <durasi> · .tiktokqc <teks>
-            // Gambar layar tiruan buat lucu-lucuan (story IG, telepon WA, chat TikTok
-            // ditekan lama). Foto profil sama kayak .ignotes (fotoLayar).
-            const cmdLayar = (lower.match(/^\.(igstory|sleepcall|tiktokqc)(?=\s|$)/) || capLow.match(/^\.(igstory|sleepcall|tiktokqc)(?=\s|$)/) || [])[1];
+            // .igstory <nama> | <teks> · .sleepcall <nama> | <durasi> · .tiktokqc <teks> · .waiphone <teks>
+            // Gambar layar tiruan buat lucu-lucuan (story IG, telepon WA, chat TikTok /
+            // WA iPhone ditekan lama). Foto profil sama kayak .ignotes (fotoLayar);
+            // .waiphone gak ada foto profilnya.
+            const cmdLayar = (lower.match(/^\.(igstory|sleepcall|tiktokqc|waiphone)(?=\s|$)/) || capLow.match(/^\.(igstory|sleepcall|tiktokqc|waiphone)(?=\s|$)/) || [])[1];
             if (cmdLayar) {
                 const rawCmd = lower.startsWith(`.${cmdLayar}`) ? text : capRaw;
                 const isi = rawCmd.slice(cmdLayar.length + 1).replace(/\s+/g, ' ').trim();
@@ -9976,6 +10028,8 @@ async function startBot() {
                         '> durasi boleh gak diisi (diacak) · formatnya jj:mm:dd atau mm:dd'),
                     tiktokqc: caraPakai('.tiktokqc <teks>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .tiktokqc hai guys\n' +
                         '> tanpa foto = foto profil WA kamu'),
+                    waiphone: caraPakai('.waiphone <teks>', 'Contoh: .waiphone km g kangen aku\n' +
+                        '> jamnya ikut jam sekarang (WIB)'),
                 }[cmdLayar];
                 const dua = (n) => String(n).padStart(2, '0');
                 let nama = namaWA, teks = '', durasi = '';
@@ -9991,7 +10045,7 @@ async function startBot() {
                 } else teks = isi;
                 if (cmdLayar !== 'sleepcall' && !teks) { await balas(bantuan); return; }
                 const maksNama = cmdLayar === 'sleepcall' ? SLC.NAMA_MAKS : IGS.NAMA_MAKS;
-                const maksTeks = cmdLayar === 'tiktokqc' ? TQC.TEKS_MAKS : IGS.TEKS_MAKS;
+                const maksTeks = { tiktokqc: TQC.TEKS_MAKS, waiphone: WAI.TEKS_MAKS }[cmdLayar] || IGS.TEKS_MAKS;
                 if ([...nama].length > maksNama) { await balas(`❌ Namanya kepanjangan, maksimal ${maksNama} huruf.`); return; }
                 if ([...teks].length > maksTeks) { await balas(`❌ Teksnya kepanjangan (${[...teks].length} huruf), maksimal ${maksTeks}.`); return; }
                 const cdL = cooldown(senderNum, cmdLayar, CD.layar);
@@ -10000,6 +10054,11 @@ async function startBot() {
                 let foto = null;
                 const out = tmp('jpg');
                 try {
+                    if (cmdLayar === 'waiphone') {
+                        await bikinWaIphone({ teks, jam: jamIphone(), out });
+                        await kirimGambar(out, '📱 *WA iPhone*');
+                        return;
+                    }
                     foto = await fotoLayar();
                     if (cmdLayar === 'igstory') {
                         await bikinIgStory({ foto, nama, teks, jam: 1 + Math.floor(Math.random() * 23), out });
