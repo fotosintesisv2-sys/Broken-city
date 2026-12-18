@@ -4749,11 +4749,23 @@ const MENU_CARDS = [
         file: '3.jpg', color: '0x2E7D32',
         title: '🧰 Lainnya',
         body: 'Upload file jadi link, intip foto sekali-lihat, cek status bot, atau liat semua perintah sekaligus.',
-        footer: BOT_NAME,
+        footer: 'satu lagi 👉',
         buttons: [
             { text: '🧰 Lainnya', id: 'menu_lainnya' },
             { text: '📜 Semua perintah', id: 'menu_all' },
             { text: '🏓 Ping', id: '.ping' },
+        ],
+    },
+    {
+        // Gambar: menu/4.jpg kalau ada, kalau gak ada pakai cuplikan game dari repo.
+        file: '4.jpg', cadangan: path.join(__dirname, 'assets', 'menu-game.jpg'), color: '0x6A1B9A',
+        title: '🎮 Game',
+        body: 'Main langsung di chat: kucing lari di atap, bertahan dari zombie, atau catur lawan bot / temen (papannya langsung kehubung).',
+        footer: BOT_NAME,
+        buttons: [
+            { text: '🐱 Akane Run', id: '.akanerun' },
+            { text: '🧟 Dead Floor', id: '.zombie' },
+            { text: '♟ Catur', id: '.chess' },
         ],
     },
 ];
@@ -4761,7 +4773,9 @@ const MENU_CARDS = [
 async function buildMenuCards(sock) {
     const cards = [];
     for (const c of MENU_CARDS) {
-        const imageMessage = await menuCardMedia(sock, MENU_IMAGE_DIR + '/' + c.file, c.color);
+        const fileMenu = MENU_IMAGE_DIR + '/' + c.file;
+        const gambar = !fs.existsSync(fileMenu) && c.cadangan && fs.existsSync(c.cadangan) ? c.cadangan : fileMenu;
+        const imageMessage = await menuCardMedia(sock, gambar, c.color);
         cards.push({
             header: { title: c.title, hasMediaAttachment: true, imageMessage },
             body: { text: c.body },
@@ -6164,7 +6178,7 @@ async function startBot() {
                 }
             }
 
-            // .menu — carousel 3 kartu; .menu <kategori> / tombol menu_<kategori> → menu teks
+            // .menu — carousel 4 kartu (Media, Alat, Lainnya, Game); .menu <kategori> / tombol menu_<kategori> → menu teks
             if (lower === '.menu' || lower === '.help' || lower.startsWith('.menu ')
                 || /^menu_[a-z]+$/.test(lower)) {
                 const btnSub = /^menu_([a-z]+)$/.exec(lower);
