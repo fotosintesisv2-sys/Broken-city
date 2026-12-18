@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "🔎 .antiranjau: stiker bersuara baru dikirim ke chat pribadi admin buat dinilai. Reply stikernya .s = blokir, .b = biarin",
     "💣 .antiranjau on/off (admin): stiker bersuara yang kencang/frekuensi tinggi atau udah ditandai admin dihapus, pengirimnya di-mute 5 detik, ngulang 10 menit. Ada juga .antiranjau semua (larang semua stiker bersuara) & .antiranjau tandai (reply stikernya)",
     "👀 .vv sekarang ada sticker gerak ngintipnya",
     "🎬 .storyedit: bikin video story 9:16 dari foto/video/album kamu (judul, tag, kolom cari, kartu foto, lagu). Ketik .storyedit buat formatnya",
