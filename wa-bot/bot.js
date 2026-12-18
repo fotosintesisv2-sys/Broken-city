@@ -5428,6 +5428,13 @@ function stanzaAttrPut(node) {
         mediatype: [...new Set(encs.map(e => e.attrs?.mediatype).filter(Boolean))].join(',') || '-',
     });
     if (stanzaAttrCache.size > RAW_MSG_MAX) stanzaAttrCache.delete(stanzaAttrCache.keys().next().value);
+    // View-once yang isinya ditahan server WA: stanza cuma bawa <unavailable type="view_once…">
+    // tanpa <enc>, jadi Baileys gak ngasih isi pesan sama sekali (lihat .vv).
+    const un = Array.isArray(node.content) ? node.content.find(c => c?.tag === 'unavailable') : null;
+    if (un && String(un.attrs?.type || '').includes('view_once')) {
+        voDitahanPut(id);
+        console.log(`🙈 [vv] View-once ${id} di ${node.attrs.from || '?'}: WA cuma ngirim tanda (unavailable type=${un.attrs.type}), isinya gak dikirim ke bot.`);
+    }
 }
 
 // JSON pesan: field biner dipendekin, Long jadi string.
@@ -5474,6 +5481,13 @@ function analyzeMediaBuffer(buf) {
 const vvCache = new Map();
 const VV_CACHE_MAX    = 50;
 const VV_CACHE_TTL_MS = 60 * 60 * 1000;
+// Id view-once yang isinya ditahan WA (cuma tanda "unavailable" yang nyampe ke bot).
+// Dipakai .vv biar bisa bilang alasan yang pasti. Maks 200 id, yang paling lama dibuang.
+const voDitahan = new Set();
+function voDitahanPut(id) {
+    voDitahan.add(id);
+    if (voDitahan.size > 200) voDitahan.delete(voDitahan.values().next().value);
+}
 function vvCachePut(id, entry) {
     const now = Date.now();
     for (const [k, v] of vvCache) { if (now - v.ts > VV_CACHE_TTL_MS) vvCache.delete(k); }
@@ -5710,13 +5724,20 @@ async function startBot() {
             const isViewOnce = !!viewOnceInner;
             const mcEffective = viewOnceInner || mc;
 
-            // Simpan view-once yang masuk (sebelum filter apa pun) buat dipakai .vv
+            // Simpan view-once yang masuk (sebelum filter apa pun) buat dipakai .vv.
+            // Di grup/chat yang pesan sementaranya nyala, view-once bisa kebungkus
+            // ephemeralMessage dulu — dibuka juga di sini.
             {
-                const _voMedia = mcEffective.imageMessage || mcEffective.videoMessage;
-                if (_voMedia && (isViewOnce || _voMedia.viewOnce) && msg.key?.id) {
+                const _voBase  = mc.ephemeralMessage?.message || mc;
+                const _voInner = _voBase.viewOnceMessage?.message ||
+                                 _voBase.viewOnceMessageV2?.message ||
+                                 _voBase.viewOnceMessageV2Extension?.message || null;
+                const _voMsg   = _voInner || _voBase;
+                const _voMedia = _voMsg.imageMessage || _voMsg.videoMessage;
+                if (_voMedia && (_voInner || _voMedia.viewOnce) && msg.key?.id) {
                     vvCachePut(msg.key.id, {
-                        msg:  { key: msg.key, message: mcEffective },
-                        type: mcEffective.imageMessage ? 'image' : 'video',
+                        msg:  { key: msg.key, message: _voMsg },
+                        type: _voMsg.imageMessage ? 'image' : 'video',
                     });
                 }
             }
@@ -6264,9 +6285,14 @@ async function startBot() {
                     await balas('📎 Reply foto/video sekali lihatnya, terus ketik .vv\n_Reply langsung ke pesannya, jangan yang udah di-forward._');
                     return;
                 }
-                // Gak ada di cache & salinan quote udah dibuang datanya oleh WA -> gak mungkin didownload
+                // Gak ada di cache & salinan quote gak bawa kunci media -> gak mungkin didownload.
+                // Bedain alasannya: ditahan WA (kecatat pas stanza masuk) vs bot gak nerima/lupa.
                 if (!cachedVV && !_mm?.mediaKey) {
-                    await balas('🙈 View-once ini gak bisa dibuka bot. Sejak update WhatsApp, isinya gak dikirim lagi ke perangkat tertaut (termasuk bot). Buka langsung dari HP ya.');
+                    if (voDitahan.has(ctxInfo?.stanzaId)) {
+                        await balas('🙈 View-once ini isinya gak dikirim WhatsApp ke bot — yang nyampe cuma tandanya doang. Ini dari server WA buat perangkat tertaut, bukan error bot. Buka langsung dari HP ya.');
+                    } else {
+                        await balas('🙈 Bot gak punya isi view-once ini. Biasanya karena pesannya masuk pas bot lagi mati/restart, atau udah lewat 1 jam.\n_Kirim view-once baru, terus langsung reply .vv._');
+                    }
                     return;
                 }
 
