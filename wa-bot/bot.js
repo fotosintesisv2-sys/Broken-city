@@ -2832,7 +2832,8 @@ async function hukumAntiAudio(sock, { msg, gid, jid, num, altNum, alasan }) {
         }
         _aaVideo.set(k, now);
         if (_aaVideo.size > 2000) _aaVideo.delete(_aaVideo.keys().next().value);
-        await sock.sendMessage(gid, { video: fs.readFileSync(AA_VIDEO), caption, mentions: [jid] });
+        // gifPlayback: langsung muter & ngulang tanpa suara (sama kayak .chess).
+        await sock.sendMessage(gid, { video: fs.readFileSync(AA_VIDEO), gifPlayback: true, caption, mentions: [jid] });
     } catch (e) {
         console.warn('[antiaudio] video gagal, kirim teks:', e?.message);
         await sock.sendMessage(gid, { text: caption, mentions: [jid] }).catch(() => {});
