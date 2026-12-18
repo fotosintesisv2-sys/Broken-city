@@ -564,26 +564,37 @@ async function bikinStickerBrat(teks, out) {
 // ============================================================
 //  BALASAN NOTES ALA INSTAGRAM (.ignotes)
 // ============================================================
-// Gambar 1080x1406: lembar balasan note (nama · waktu, foto profil bulat,
-// gelembung note, kolom "Balas ke ...", keyboard). Bagian yang tetap (lembar
-// putih, kolom balas + emoji, keyboard) udah jadi di assets/ignotes/template.png
+// Gambar 1080x1406 kayak screenshot lembar balasan note: di atas deretan note
+// (digelapin), di bawahnya nama · waktu, foto profil bulat + titik, gelembung
+// note, kolom "Balas ke ...", keyboard 2 baris. Bagian yang tetap (lembar putih,
+// kolom balas + emoji, keyboard) udah jadi di assets/ignotes/template.png
 // (dibikin buat_template.py — angka posisinya harus sama dengan IGN di bawah).
-// Sisanya digambar ffmpeg: latar = foto diblur & digelapin, foto bulat, gelembung
-// tumpul (geq), teks Inter, emoji dari Twemoji. Gambarnya datar (gak miring 3D)
-// dan gak ada logo Instagram.
+// Sisanya digambar ffmpeg. Deretan note atas: urutan ke-2 = si pembuat note
+// (foto + potongan note-nya), sisanya bulatan inisial dengan nama acak (hiasan).
+// Gambarnya datar (gak miring) dan gak ada logo Instagram.
 const IGN_TEMPLATE = path.join(__dirname, 'assets', 'ignotes', 'template.png');
 const FONT_INTER   = path.join(FONT_DIR, 'Inter-Regular.otf');
 const FONT_INTER_B = path.join(FONT_DIR, 'Inter-SemiBold.otf');
 const IGN = {
     W: 1080, H: 1406,
-    KEPALA_Y: 404, KEPALA_PX: 34, KEPALA_MAX: 980,       // "nama · N detik" (tengah)
-    AV: 180, AV_X: 56, AV_CY: 568,                         // foto profil bulat
-    BUB_X: 268, BUB_ATAS: 440, BUB_BAWAH: 730,            // gelembung note
-    BUB_R: 34, BUB_PADX: 30, BUB_PADY: 24, BUB_TEKS_MAX: 640,
-    TEKS_PX: [40, 36, 32, 30, 27, 24, 22], BARIS_MAKS: 4, SPASI: 1.32,
-    BALAS_X: 78, BALAS_Y: 802, BALAS_PX: 34, BALAS_MAX: 580,  // di kolom balas template
+    // Deretan note di atas (sebelum digelapin)
+    BARIS_CY: 185, BARIS_D: 180, BARIS_X: [115, 425, 740, 1030], BARIS_PEMBUAT: 1,
+    LABEL_Y: 306, LABEL_PX: 28, LABEL_MAKS: 12, CATAT_Y: 46, CATAT_PX: 24, CATAT_H: 50,
+    GELAP: '0x14163a@0.6',
+    // Lembar balasan
+    KEPALA_Y: 478, KEPALA_PX: 38, KEPALA_MAX: 980,       // "nama · N detik" (tengah)
+    AV: 190, AV_X: 112, AV_CY: 640,                        // foto profil bulat
+    TITIK_X: 291, TITIK_Y: 709, TITIK_D: 52, TITIK_DALAM: 40,  // titik di kanan bawah foto
+    BUB_X: 331, BUB_ATAS: 515, BUB_BAWAH: 782, BUB_GESER: -15,   // gelembung note
+    BUB_R: 30, BUB_PADX: 22, BUB_PADY: 16, BUB_TEKS_MAX: 590,
+    TEKS_PX: [40, 36, 32, 30, 27, 24, 22], BARIS_MAKS: 4, SPASI: 1.45,
+    BALAS_X: 53, BALAS_Y: 852, BALAS_PX: 38, BALAS_MAX: 560,  // di kolom balas template
     NAMA_MAKS: 24, PESAN_MAKS: 120,
 };
+// Isi bulatan hiasan di deretan atas (bukan akun beneran).
+const IGN_NAMA_ACAK  = ['nayla.r', 'dimss_', 'rara.aa', 'kevin.jr', 'salsaa_', 'fikri.z', 'ayuu.n', 'bimaa_', 'tasya.p', 'raka.dw'];
+const IGN_CATAT_ACAK = ['gabut', 'ngantuk', 'laper', 'otw', 'mager', 'hujan terus', 'pengen jajan', 'lagi sibuk'];
+const IGN_WARNA      = ['0xc2185b', '0x7b1fa2', '0x00897b', '0xef6c00', '0x3949ab', '0xc62828', '0x6d4c41'];
 
 /**
  * ukurKata ngukur spasi = lebar "H H" − "HH" (cuma lebar karakter spasinya),
@@ -606,51 +617,105 @@ async function ignUkur(teks, font, px) {
 }
 
 /**
- * Pecah teks jadi kata. Kata panjang (mis. "wkwkwkwk…") dipotong tiap 6 huruf
- * biar bisa turun baris di mana aja; potongan lanjutan ditandai sambung (digambar
- * nempel tanpa spasi). Emoji dihitung satu (emoji gabungan/skin tone gak kebelah).
+ * Pecah teks jadi kata. Kata panjang (> 12 huruf, mis. "wkwkwkwk…") dipotong tiap
+ * 6 huruf biar bisa turun baris di mana aja; potongan lanjutan ditandai sambung
+ * (digambar nempel tanpa spasi). Kata biasa gak dipotong (sambungan potongan
+ * kelihatan agak renggang). Emoji dihitung satu (emoji gabungan/skin tone gak kebelah).
  * @returns {{teks: string, sambung: boolean}[]}
  */
 const ignPecahKata = (teks) => teks.split(' ').filter(Boolean).flatMap(k => {
     const h = pecahEmoji(k).flatMap(sg => sg.type === 'emoji' ? [sg.value] : [...sg.value]);
+    if (h.length <= 12) return [{ teks: k, sambung: false }];
     const out = [];
     for (let i = 0; i < h.length; i += 6) out.push({ teks: h.slice(i, i + 6).join(''), sambung: i > 0 });
     return out;
 });
 
+/** Potong teks jadi maks n huruf (emoji dihitung satu) + "…" kalau kepotong. */
+function ignPotong(teks, n) {
+    const h = pecahEmoji(teks).flatMap(sg => sg.type === 'emoji' ? [sg.value] : [...sg.value]);
+    return h.length > n ? h.slice(0, n).join('').trimEnd() + '…' : teks;
+}
+const ignAcak = (arr, n) => [...arr].sort(() => Math.random() - 0.5).slice(0, n);
+
 /**
  * @param {{foto: string|null, nama: string, pesan: string, detik: number, out: string}} o
- *        foto = path gambar (latar & foto profil); null → latar polos + huruf depan nama.
+ *        foto = path gambar foto profil; null → bulatan abu + huruf depan nama.
  */
 async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
     if (!fs.existsSync(IGN_TEMPLATE)) throw new Error('file assets/ignotes/template.png belum ada di bot');
     const yAlign = await dtYAlign();
-    const ops = [];
+    const opsAtas = [], ops = [];
+
+    // Hiasan deretan atas: nama acak, inisial, warna, note pendek (yang terakhir kepotong, tanpa note).
+    const lain = ignAcak(IGN_NAMA_ACAK, 3);
+    const warna = ignAcak(IGN_WARNA, 3);
+    const catatLain = ignAcak(IGN_CATAT_ACAK, 2);
+    // Potongan note si pembuat: kata-kata awal sampai ±9 huruf, terus "...".
+    const kataAwal = pesan.split(' ');
+    let catatPembuat = ignPotong(kataAwal[0], 9).replace(/…$/, '');
+    for (let i = 1; i < kataAwal.length && [...`${catatPembuat} ${kataAwal[i]}`].length <= 9; i++) catatPembuat += ' ' + kataAwal[i];
+    if (catatPembuat !== pesan) catatPembuat += '...';
 
     const kataPesan = ignPecahKata(pesan);
     const REF = IGN.TEKS_PX[0];
-    const [kN, kS, kB, kP] = await Promise.all([
+    const [kN, kS, kB, kP, kL, kC, ukurLain] = await Promise.all([
         ignUkur(nama, FONT_INTER_B, IGN.KEPALA_PX),
         ignUkur(`· ${detik} detik`, FONT_INTER, IGN.KEPALA_PX),
-        ignUkur(`Balas ke ${[...nama.split(' ')[0]].slice(0, 16).join('')}`, FONT_INTER, IGN.BALAS_PX),
+        ignUkur(`Balas ke ${ignPotong(nama.split(' ')[0], 16)}`, FONT_INTER, IGN.BALAS_PX),
         ignUkurKata(kataPesan.map(x => x.teks), FONT_INTER, REF),
+        ignUkur(ignPotong(nama, IGN.LABEL_MAKS), FONT_INTER, IGN.LABEL_PX),
+        ignUkur(catatPembuat, FONT_INTER, IGN.CATAT_PX),
+        ukurTeks(catatLain, FONT_INTER, IGN.CATAT_PX),
     ]);
 
-    // Kepala: nama tebal hitam + "· N detik" abu, di tengah. Kekecilan kalau kepanjangan.
-    const kk = Math.min(1, IGN.KEPALA_MAX / (kN.w + kN.M.space + kS.w));
-    const lebarKepala = (kN.w + kN.M.space + kS.w) * kk;
+    // ── Deretan atas ──
+    const bulatan = [];   // { x, isi: 'foto' | {warna, inisial} }
+    const catatan = [];   // gelembung kecil di atas bulatan: { cx, w }
+    let iLain = 0;
+    IGN.BARIS_X.forEach((cx, i) => {
+        const x = cx - IGN.BARIS_D / 2;
+        if (i === IGN.BARIS_PEMBUAT) {
+            bulatan.push({ x, isi: 'foto' });
+            opsBaris(opsAtas, kL.M, kL.M.words, 1, cx - kL.w / 2, kL.M.space, IGN.LABEL_Y - kL.M.refH / 2,
+                { font: FONT_INTER, size: IGN.LABEL_PX, color: '0x262626' });
+            catatan.push({ cx, w: kC.w });
+            opsBaris(opsAtas, kC.M, kC.M.words, 1, cx - kC.w / 2, kC.M.space, IGN.CATAT_Y - kC.M.refH / 2,
+                { font: FONT_INTER, size: IGN.CATAT_PX, color: '0x262626' });
+            return;
+        }
+        const label = lain[iLain], c = catatLain[iLain];
+        const huruf = label.replace(/[^a-z]/g, '');
+        const inisial = (huruf[0] + (label.split(/[._]/)[1]?.[0] || huruf[1] || '')).toUpperCase();
+        bulatan.push({ x, isi: { warna: warna[iLain], inisial } });
+        // Teks polos tanpa emoji → ditengahin langsung pakai text_w drawtext.
+        opsAtas.push({ text: label, font: FONT_INTER, size: IGN.LABEL_PX, color: '0x262626',
+            x: `${cx}-text_w/2`, y: Math.round(IGN.LABEL_Y - kL.M.refH / 2 - kL.M.refTop) });
+        const uc = ukurLain[iLain];
+        if (i < IGN.BARIS_X.length - 1 && c && uc) {
+            catatan.push({ cx, w: uc.w });
+            opsAtas.push({ text: c, font: FONT_INTER, size: IGN.CATAT_PX, color: '0x262626',
+                x: `${cx}-text_w/2`, y: Math.round(IGN.CATAT_Y - kC.M.refH / 2 - kC.M.refTop) });
+        }
+        iLain++;
+    });
+
+    // ── Kepala: nama tebal hitam + "· N detik" abu, di tengah. Kekecilan kalau kepanjangan. ──
+    const sela = kN.M.space * 1.8;   // jarak nama ke "·" agak lega kayak aslinya
+    const kk = Math.min(1, IGN.KEPALA_MAX / (kN.w + sela + kS.w));
+    const lebarKepala = (kN.w + sela + kS.w) * kk;
     const yKepala = IGN.KEPALA_Y - kN.M.refH * kk / 2;
     let x = (IGN.W - lebarKepala) / 2;
-    opsBaris(ops, kN.M, kN.M.words, kk, x, kN.M.space * kk, yKepala, { font: FONT_INTER_B, size: Math.round(IGN.KEPALA_PX * kk), color: '0x111111' });
-    x += (kN.w + kN.M.space) * kk;
-    opsBaris(ops, kS.M, kS.M.words, kk, x, kS.M.space * kk, yKepala, { font: FONT_INTER, size: Math.round(IGN.KEPALA_PX * kk), color: '0x8e8e8e' });
+    opsBaris(ops, kN.M, kN.M.words, kk, x, kN.M.space * kk, yKepala, { font: FONT_INTER_B, size: Math.round(IGN.KEPALA_PX * kk), color: '0x262626' });
+    x += (kN.w + sela) * kk;
+    opsBaris(ops, kS.M, kS.M.words, kk, x, kS.M.space * kk, yKepala, { font: FONT_INTER, size: Math.round(IGN.KEPALA_PX * kk), color: '0x9b9ba6' });
 
-    // "Balas ke ..." di kolom balas.
+    // ── "Balas ke ..." di kolom balas. ──
     const kb = Math.min(1, IGN.BALAS_MAX / kB.w);
     opsBaris(ops, kB.M, kB.M.words, kb, IGN.BALAS_X, kB.M.space * kb, IGN.BALAS_Y - kB.M.refH * kb / 2,
-        { font: FONT_INTER, size: Math.round(IGN.BALAS_PX * kb), color: '0x8e8e8e' });
+        { font: FONT_INTER, size: Math.round(IGN.BALAS_PX * kb), color: '0xa8a8b3' });
 
-    // Isi note: ukuran terbesar yang muat ≤ BARIS_MAKS baris (rata kiri).
+    // ── Isi note: ukuran terbesar yang muat ≤ BARIS_MAKS baris (rata kiri). ──
     // jarak(i) = jarak sebelum kata ke-i kalau masih sebaris (potongan sambung: rapet).
     const jarak = (i, k) => (kataPesan[i].sambung ? kP.gap : kP.space) * k;
     const bungkus = (k) => {
@@ -672,63 +737,87 @@ async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
     const lebarBaris = baris.map(idx => idx.reduce((a, j, n) => a + kP.words[j].w * k + (n ? jarak(j, k) : 0), 0));
     const bw = Math.round(Math.max(...lebarBaris, 60) + IGN.BUB_PADX * 2);
     const bh = Math.round(baris.length * lh + IGN.BUB_PADY * 2);
-    const by = Math.round(Math.min(Math.max(IGN.AV_CY - bh / 2, IGN.BUB_ATAS), IGN.BUB_BAWAH - bh));
+    const by = Math.round(Math.min(Math.max(IGN.AV_CY + IGN.BUB_GESER - bh / 2, IGN.BUB_ATAS), IGN.BUB_BAWAH - bh));
     baris.forEach((idx, i) => {
         let bx = IGN.BUB_X + IGN.BUB_PADX;
         idx.forEach((j, n) => {
             if (n) bx += jarak(j, k);
             opsBaris(ops, kP, [kP.words[j]], k, bx, 0, by + IGN.BUB_PADY + i * lh + (lh - kP.refH * k) / 2,
-                { font: FONT_INTER, size: px, color: '0x111111' });
+                { font: FONT_INTER, size: px, color: '0x262626' });
             bx += kP.words[j].w * k;
         });
     });
 
+    // ── Rakit gambar pakai ffmpeg ──
     const files = [], emojiFiles = [];
     try {
-        const args = ['-v', 'error', '-y'];
-        if (foto) args.push('-i', foto); else args.push('-f', 'lavfi', '-i', `color=c=0x5a5d72:s=${IGN.W}x${IGN.H}:d=1`);
-        args.push('-i', IGN_TEMPLATE);
-        if (foto) args.push('-i', foto); else args.push('-f', 'lavfi', '-i', `color=c=0xc5c7d0:s=${IGN.AV}x${IGN.AV}:d=1`);
-        const A = IGN.AV, rA = A / 2;
-        const bulat = `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*clip(${rA}-hypot(X-${rA - 0.5},Y-${rA - 0.5})+0.5,0,1)'`;
-        let avatar;
-        if (foto) avatar = `[2:v]scale=${A}:${A}:force_original_aspect_ratio=increase,crop=${A}:${A},setsar=1,${bulat}[av]`;
+        const args = ['-v', 'error', '-y', '-i', IGN_TEMPLATE];
+        let n = 0;   // indeks input terakhir
+        if (foto) { args.push('-i', foto); n++; }
+        const bulat = (d) => `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*clip(${d / 2}-hypot(X-${d / 2 - 0.5},Y-${d / 2 - 0.5})+0.5,0,1)'`;
+        const tumpul = (w, h, r, warnaIsi) => {
+            r = Math.min(r, h / 2);
+            return `color=c=${warnaIsi}:s=${w}x${h}:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
+                `a='255*clip(${r}+0.5-hypot(max(0,max(${r}-X,X-(W-1-${r}))),max(0,max(${r}-Y,Y-(H-1-${r})))),0,1)'`;
+        };
+        const teksFile = (t) => { const f = drawTextFile(t); files.push(f); return f; };
+        const A = IGN.AV, D = IGN.BARIS_D;
+        const graph = [];
+        // Foto profil (dipakai 2x: lembar + deretan atas)
+        if (foto) graph.push(`[1:v]scale=${A}:${A}:force_original_aspect_ratio=increase,crop=${A}:${A},setsar=1,${bulat(A)},split=2[av][avk0]`, `[avk0]scale=${D}:${D}[avk]`);
         else {
             const awal = ([...nama].find(c => /[\p{L}\p{N}]/u.test(c)) || '?').toUpperCase();
-            const f = drawTextFile(awal); files.push(f);
-            avatar = `[2:v]drawtext=${dtFont(FONT_INTER_B)}${dtText(f)}:fontsize=84:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2,${bulat}[av]`;
+            graph.push(`color=c=0xc5c7d0:s=${A}x${A}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(teksFile(awal))}:fontsize=84:fontcolor=white:` +
+                `x=(w-text_w)/2:y=(h-text_h)/2,${bulat(A)},split=2[av][avk0]`, `[avk0]scale=${D}:${D}[avk]`);
         }
-        const R = Math.min(IGN.BUB_R, bh / 2);
-        const tumpul = `255*clip(${R}+0.5-hypot(max(0,max(${R}-X,X-(W-1-${R}))),max(0,max(${R}-Y,Y-(H-1-${R})))),0,1)`;
-        const graph = [
-            `[0:v]scale=${IGN.W}:${IGN.H}:force_original_aspect_ratio=increase,crop=${IGN.W}:${IGN.H},setsar=1,` +
-                `boxblur=36:2,eq=brightness=-0.16:saturation=0.85,format=rgba[bg]`,
-            avatar,
-            `color=c=0xefeff5:s=${bw}x${bh}:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${tumpul}'[bub]`,
-            `[bg][1:v]overlay=0:0:format=rgb[t1]`,
-            `[t1][av]overlay=${IGN.AV_X}:${IGN.AV_CY - rA}:format=rgb[t2]`,
-            `[t2][bub]overlay=${IGN.BUB_X}:${by}:format=rgb[t3]`,
-        ];
-        const draw = ops.filter(o => o.text).map(o => {
-            const f = drawTextFile(o.text); files.push(f);
-            return `drawtext=${dtFont(o.font)}${dtText(f)}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}`;
-        });
-        graph.push(`[t3]${draw.length ? draw.join(',') : 'null'}[t4]`);
-        let last = 't4', n = 2;
-        const unduhan = new Map();   // emoji → path (emoji yang sama cukup diunduh sekali)
-        for (const o of ops.filter(o => o.emoji)) {
-            if (!unduhan.has(o.emoji)) {
-                let p = null;
-                try { p = await ambilEmoji(o.emoji); emojiFiles.push(p); } catch (e) { console.warn('[emoji] gagal ambil', o.emoji, e.message); }
-                unduhan.set(o.emoji, p);
+        let last = 'bg';
+        graph.push(`color=c=white:s=${IGN.W}x${IGN.H}:d=1,format=rgba[bg]`);
+        const tempel = (src, x, y) => { const lbl = `l${graph.length}`; graph.push(`[${last}]${src}overlay=${Math.round(x)}:${Math.round(y)}:format=rgb[${lbl}]`); last = lbl; };
+        const lapis = (filter, x, y) => { const s = `s${graph.length}`; graph.push(`${filter}[${s}]`); tempel(`[${s}]`, x, y); };
+        // Deretan atas: bulatan, gelembung note kecil
+        const titik = (cx, cy, d, dalam) => {
+            lapis(`color=c=white:s=${d}x${d}:d=1,${bulat(d)}`, cx - d / 2, cy - d / 2);
+            lapis(`color=c=0x7386ad:s=${dalam}x${dalam}:d=1,${bulat(dalam)}`, cx - dalam / 2, cy - dalam / 2);
+        };
+        for (const b of bulatan) {
+            if (b.isi === 'foto') {
+                tempel('[avk]', b.x, IGN.BARIS_CY - D / 2);
+                titik(b.x + D * 0.85, IGN.BARIS_CY + D * 0.35, 42, 32);
             }
-            const p = unduhan.get(o.emoji);
-            if (!p) continue;
-            n++;
-            args.push('-i', p);
-            graph.push(`[${n}:v]scale=${o.size}:${o.size}[e${n}]`, `[${last}][e${n}]overlay=${o.x}:${o.y}[t${n + 2}]`);
-            last = `t${n + 2}`;
+            else lapis(`color=c=${b.isi.warna}:s=${D}x${D}:d=1,drawtext=${dtFont(FONT_INTER_B)}${dtText(teksFile(b.isi.inisial))}:` +
+                `fontsize=64:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2,${bulat(D)}`, b.x, IGN.BARIS_CY - D / 2);
         }
+        for (const c of catatan) {
+            const w = Math.round(c.w + 36);
+            lapis(tumpul(w, IGN.CATAT_H, IGN.CATAT_H / 2, '0xefeff2'), Math.min(Math.max(c.cx - w / 2, 8), IGN.W - 8 - w), IGN.CATAT_Y - IGN.CATAT_H / 2);
+        }
+        // Teks & emoji: drawtext semua teks, terus emoji ditempel (emoji yang sama diunduh sekali).
+        const unduhan = new Map();
+        const tulis = async (daftar) => {
+            const draw = daftar.filter(o => o.text).map(o =>
+                `drawtext=${dtFont(o.font)}${dtText(teksFile(o.text))}:fontsize=${o.size}:fontcolor=${o.color}:x=${o.x}:y=${o.y}${yAlign}`);
+            if (draw.length) { const lbl = `l${graph.length}`; graph.push(`[${last}]${draw.join(',')}[${lbl}]`); last = lbl; }
+            for (const o of daftar.filter(o => o.emoji)) {
+                if (!unduhan.has(o.emoji)) {
+                    let p = null;
+                    try { p = await ambilEmoji(o.emoji); emojiFiles.push(p); } catch (e) { console.warn('[emoji] gagal ambil', o.emoji, e.message); }
+                    if (p) { args.push('-i', p); n++; }
+                    unduhan.set(o.emoji, p ? n : null);
+                }
+                const idx = unduhan.get(o.emoji);
+                if (idx === null) continue;
+                lapis(`[${idx}:v]scale=${o.size}:${o.size}`, o.x, o.y);
+            }
+        };
+        await tulis(opsAtas);
+        // Gelapin seluruhnya; bagian bawah ketutup lembar putih template.
+        { const lbl = `l${graph.length}`; graph.push(`[${last}]drawbox=x=0:y=0:w=iw:h=ih:color=${IGN.GELAP}:t=fill[${lbl}]`); last = lbl; }
+        tempel('[0:v]', 0, 0);
+        // Lembar balasan: foto profil + titik, gelembung note, teks
+        tempel('[av]', IGN.AV_X, IGN.AV_CY - A / 2);
+        titik(IGN.TITIK_X, IGN.TITIK_Y, IGN.TITIK_D, IGN.TITIK_DALAM);
+        lapis(tumpul(bw, bh, IGN.BUB_R, '0xeceef9'), IGN.BUB_X, by);
+        await tulis(ops);
         args.push('-filter_complex', graph.join(';'), '-map', `[${last}]`, '-frames:v', '1', '-pix_fmt', 'yuvj444p', '-q:v', '2', out);
         await execFileP('ffmpeg', args, { timeout: 60000 });
         if (!fs.existsSync(out) || fs.statSync(out).size < 1000) throw new Error('hasil gambarnya kosong');
@@ -9671,7 +9760,7 @@ async function startBot() {
 
 
             // .ignotes nama | pesan — gambar balasan note ala Instagram. Foto (caption /
-            // reply) jadi foto profil + latar blur; tanpa foto → foto profil WA pengirim,
+            // reply) jadi foto profil (lembar + deretan note atas); tanpa foto → foto profil WA pengirim,
             // gak ada juga → huruf depan nama. Tanpa "|" → nama = nama WA pengirim.
             if (/^\.ignotes(\s|$)/.test(lower) || /^\.ignotes(\s|$)/.test(capLow)) {
                 const rawCmd = /^\.ignotes(\s|$)/.test(lower) ? text : capRaw;
