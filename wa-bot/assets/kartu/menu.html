@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Menu</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{background:#0a0f1a;color:#e8eef8;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#k{max-width:520px;margin:0 auto;padding:8px}
+.hero{position:relative;border-radius:16px;overflow:hidden;aspect-ratio:16/10;background:#7fa7d8}
+.hero img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform-origin:52% 55%;animation:kb 16s ease-in-out infinite alternate}
+@keyframes kb{from{transform:scale(1.02) translate(0,0)}to{transform:scale(1.13) translate(-1.5%,1.2%)}}
+.silau{position:absolute;left:52%;top:47%;width:70%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;
+  background:radial-gradient(circle,rgba(255,255,255,.75) 0,rgba(255,255,255,.25) 18%,rgba(255,255,255,0) 55%);mix-blend-mode:screen;animation:silau 5s ease-in-out infinite}
+@keyframes silau{0%,100%{opacity:.55}50%{opacity:1}}
+.sinar{position:absolute;left:52%;top:47%;width:160%;aspect-ratio:1;transform:translate(-50%,-50%);
+  background:repeating-conic-gradient(from 0deg,rgba(255,255,255,.10) 0 4deg,rgba(255,255,255,0) 4deg 18deg);
+  -webkit-mask:radial-gradient(circle,#000 0,rgba(0,0,0,.6) 25%,transparent 60%);mask:radial-gradient(circle,#000 0,rgba(0,0,0,.6) 25%,transparent 60%);
+  mix-blend-mode:screen;animation:putar 40s linear infinite}
+@keyframes putar{to{transform:translate(-50%,-50%) rotate(360deg)}}
+#daun{position:absolute;inset:0;width:100%;height:100%}
+.hero:after{content:"";position:absolute;left:0;right:0;bottom:0;height:45%;background:linear-gradient(transparent,rgba(10,15,26,.85))}
+.on{position:absolute;z-index:2;top:10px;left:10px;font-size:10px;font-weight:800;letter-spacing:1px;padding:4px 8px;border-radius:20px;background:rgba(10,15,26,.55);color:#9ff3c4;backdrop-filter:blur(4px)}
+.on i{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3dff8a;margin-right:5px;vertical-align:1px;animation:kedip 1.6s infinite}
+@keyframes kedip{50%{opacity:.25}}
+.nama{position:absolute;z-index:2;left:14px;bottom:10px;font-size:24px;font-weight:900;letter-spacing:.5px;text-shadow:0 2px 10px rgba(0,0,0,.6)}
+.sapa{margin:12px 4px 10px;font-size:14px;color:#c9d6ea}
+.sapa b{color:#fff}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.kot{background:#121a2a;border:1px solid #22304a;border-radius:12px;padding:9px 11px}
+.kot small{display:block;font-size:9px;letter-spacing:1.2px;color:#7d8fb0;font-weight:700;margin-bottom:3px}
+.kot div{font-size:14px;font-weight:800}
+.penuh{grid-column:1/3}
+.jam{grid-column:1/3;display:flex;align-items:center;justify-content:space-between;background:linear-gradient(90deg,#0f3a55,#123049);border-color:#2a5f86}
+.jam .j{font-size:22px;font-weight:900;font-variant-numeric:tabular-nums;color:#8fd8ff;letter-spacing:1px}
+.jam .t{font-size:11px;color:#b8cde6;text-align:right}
+.tips{grid-column:1/3;display:flex;align-items:center;gap:8px;min-height:38px}
+.tips i{flex:none;width:7px;height:7px;border-radius:50%;background:#3dff8a;box-shadow:0 0 8px #3dff8a}
+.tips span{font-size:12px;color:#d3def0;transition:opacity .35s,transform .35s}
+.tips span.ganti{opacity:0;transform:translateY(5px)}
+.kaki{text-align:center;font-size:10.5px;color:#7d8fb0;margin:11px 0 3px;line-height:1.5}
+.kaki b{color:#8fd8ff}
+</style>
+</head>
+<body>
+<div id="k">
+  <div class="hero">
+    <img src="__GAMBAR__" alt="">
+    <div class="sinar"></div><div class="silau"></div>
+    <canvas id="daun"></canvas>
+    <div class="on"><i></i>ONLINE</div>
+    <div class="nama" id="nama"></div>
+  </div>
+  <div class="sapa" id="sapa"></div>
+  <div class="grid">
+    <div class="kot"><small>STATUS</small><div id="status"></div></div>
+    <div class="kot"><small>MODE</small><div id="mode"></div></div>
+    <div class="kot"><small>TOTAL FITUR</small><div id="fitur"></div></div>
+    <div class="kot"><small>RUNTIME</small><div id="runtime"></div></div>
+    <div class="kot penuh" id="kCuaca"><small>CUACA</small><div id="cuaca"></div></div>
+    <div class="kot jam"><div class="j" id="jam">--:--:--</div><div class="t" id="tgl"></div></div>
+    <div class="kot tips"><i></i><span id="tip"></span></div>
+  </div>
+  <div class="kaki" id="kaki"></div>
+</div>
+<script>
+(function(){
+'use strict';
+var D=/*__DATA__*/{};
+function $(i){return document.getElementById(i)}
+$('nama').textContent=D.nama||'';
+var s=$('sapa');s.appendChild(document.createTextNode('👋 Halo, '));var b=document.createElement('b');b.textContent=D.user||'kak';s.appendChild(b);s.appendChild(document.createTextNode('! Mau dibantu apa hari ini?'));
+$('status').textContent=D.status||'-';$('mode').textContent=D.mode||'-';$('fitur').textContent=D.fitur||'-';
+if(D.cuaca)$('cuaca').textContent=D.cuaca;else $('kCuaca').style.display='none';
+$('kaki').innerHTML='';var k1=document.createElement('div');k1.appendChild(document.createTextNode('Geser '));var kb=document.createElement('b');kb.textContent='kartu menu';k1.appendChild(kb);k1.appendChild(document.createTextNode(' di pesan berikutnya, atau ketik .menu <kategori>'));
+var k2=document.createElement('div');k2.textContent='✦ '+(D.nama||'');$('kaki').appendChild(k1);$('kaki').appendChild(k2);
+
+/* runtime & jam: dihitung dari jam HP, mulai bot dikirim dari bot */
+var HARI=['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'],BLN=['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
+function dua(n){return (n<10?'0':'')+n}
+function runtime(ms){var d=Math.max(0,Math.floor(ms/1000)),h=Math.floor(d/86400),j=Math.floor(d%86400/3600),m=Math.floor(d%3600/60),dt=d%60;
+  return h?h+'h '+j+'j '+m+'m':j?j+'j '+m+'m '+dt+'d':m+'m '+dt+'d'}
+function tik(){var n=new Date();$('jam').textContent=dua(n.getHours())+':'+dua(n.getMinutes())+':'+dua(n.getSeconds());
+  $('tgl').textContent=HARI[n.getDay()]+', '+n.getDate()+' '+BLN[n.getMonth()]+' '+n.getFullYear();
+  $('runtime').textContent=D.mulai?runtime(Date.now()-D.mulai):'-'}
+tik();setInterval(tik,1000);
+
+/* tips gantian */
+var tips=D.tips||[],ti=0,el=$('tip');
+if(tips.length){el.textContent=tips[0];
+  setInterval(function(){el.className='ganti';setTimeout(function(){ti=(ti+1)%tips.length;el.textContent=tips[ti];el.className=''},350)},3800)}
+
+/* daun tertiup angin di atas gambar */
+var cv=$('daun'),g=cv.getContext('2d'),W=0,H=0,L=[];
+function ukur(){var r=cv.getBoundingClientRect(),dpr=Math.min(2,window.devicePixelRatio||1);W=r.width;H=r.height;cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr);g.setTransform(dpr,0,0,dpr,0,0)}
+function baru(awal){var hijau=Math.random()<.82;
+  return {x:awal?Math.random()*W:-20-Math.random()*W*.4,y:awal?Math.random()*H:H*(.2+Math.random()*1),s:2.2+Math.random()*3.2,
+    vx:.5+Math.random()*1.1,vy:-.15-Math.random()*.55,a:Math.random()*6.3,va:(Math.random()-.5)*.12,f:Math.random()*6.3,vf:.06+Math.random()*.1,
+    c:hijau?['#3f9a3a','#5cb84a','#7ccf5e','#2f7d34'][Math.floor(Math.random()*4)]:'#eef6ff',o:.65+Math.random()*.35}}
+function mulai(){ukur();L=[];var n=Math.round(W*H/2600);for(var i=0;i<n;i++)L.push(baru(true))}
+var t=0;
+function gambar(){
+  t++;g.clearRect(0,0,W,H);
+  var angin=Math.sin(t*.008)*.5;
+  for(var i=0;i<L.length;i++){var p=L[i];
+    p.x+=p.vx+angin;p.y+=p.vy+Math.sin(p.f)*.35;p.a+=p.va;p.f+=p.vf;
+    if(p.x>W+20||p.y<-20){L[i]=baru(false);continue}
+    g.save();g.translate(p.x,p.y);g.rotate(p.a);g.scale(Math.max(.15,Math.abs(Math.cos(p.f))),1);
+    g.globalAlpha=p.o;g.fillStyle=p.c;g.beginPath();g.ellipse(0,0,p.s,p.s*.45,0,0,7);g.fill();
+    g.globalAlpha=p.o*.5;g.strokeStyle='rgba(0,40,0,.6)';g.lineWidth=.6;g.beginPath();g.moveTo(-p.s,0);g.lineTo(p.s,0);g.stroke();
+    g.restore();}
+  requestAnimationFrame(gambar);
+}
+window.addEventListener('resize',ukur);
+mulai();gambar();
+})();
+</script>
+</body>
+</html>

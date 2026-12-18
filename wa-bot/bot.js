@@ -644,6 +644,75 @@ async function kirimGameHtml(sock, jid, html, judul, trustedSources = [], opsi =
     return msg;
 }
 
+// ── KARTU MENU (.menu) ───────────────────────────────────────────────────────
+// Kartu HTML di atas carousel menu: gambar gedung dari video (latar diam, daun &
+// cahayanya dianimasiin di kartu biar ringan), sapaan, status, mode, total fitur,
+// runtime & jam yang jalan, cuaca (opsional), tips gantian. Cuma kebuka di WA Android;
+// HP lain lihat teks judulnya doang, carousel tetap dikirim abis ini.
+const KARTU_DIR = path.join(__dirname, 'assets', 'kartu');
+let _latarMenu = null;
+function latarMenu() {
+    if (_latarMenu === null) {
+        try { _latarMenu = 'data:image/jpeg;base64,' + fs.readFileSync(path.join(KARTU_DIR, 'menu-latar.jpg')).toString('base64'); }
+        catch { _latarMenu = ''; }
+    }
+    return _latarMenu;
+}
+
+// Cuaca buat kartu menu. Aktif kalau CUACA_KOTA diisi di .env (mis. Bandung).
+// Sumber: open-meteo.com (gratis, tanpa key) — yang dikirim ke sana cuma nama kota
+// & koordinatnya, bukan data user. Disimpan 20 menit biar .menu gak nunggu terus.
+const KODE_CUACA = [
+    [[0], '☀️', 'Cerah'], [[1], '🌤', 'Cerah berawan'], [[2], '⛅', 'Berawan sebagian'], [[3], '☁️', 'Mendung'],
+    [[45, 48], '🌫', 'Berkabut'], [[51, 53, 55, 56, 57], '🌦', 'Gerimis'], [[61, 63, 66, 80, 81], '🌧', 'Hujan'],
+    [[65, 67, 82], '🌧', 'Hujan deras'], [[71, 73, 75, 77, 85, 86], '🌨', 'Salju'], [[95, 96, 99], '⛈', 'Badai petir'],
+];
+let _cuacaCache = { t: 0, teks: '' };
+let _cuacaLok = null;
+async function ambilCuaca() {
+    const kota = env('CUACA_KOTA');
+    if (!kota) return '';
+    if (Date.now() - _cuacaCache.t < 20 * 60 * 1000) return _cuacaCache.teks;
+    try {
+        if (!_cuacaLok || _cuacaLok.kota !== kota) {
+            const g = await axios.get('https://geocoding-api.open-meteo.com/v1/search',
+                { params: { name: kota, count: 1, language: 'id' }, timeout: 4000 });
+            const r = g.data?.results?.[0];
+            if (!r) throw new Error(`kota "${kota}" gak ketemu`);
+            _cuacaLok = { kota, lat: r.latitude, lon: r.longitude, nama: r.name };
+        }
+        const w = await axios.get('https://api.open-meteo.com/v1/forecast',
+            { params: { latitude: _cuacaLok.lat, longitude: _cuacaLok.lon, current: 'temperature_2m,weather_code', timezone: 'auto' }, timeout: 4000 });
+        const c = w.data?.current;
+        if (!c) throw new Error('data cuaca kosong');
+        const k = KODE_CUACA.find(([kode]) => kode.includes(c.weather_code)) || [[], '🌡', 'Cuaca'];
+        _cuacaCache = { t: Date.now(), teks: `📍 ${_cuacaLok.nama} · ${k[2]} ${k[1]} ${Math.round(c.temperature_2m)}°C` };
+    } catch (e) {
+        console.warn('[menu] cuaca gagal:', e.message);
+        _cuacaCache = { t: Date.now() - 15 * 60 * 1000, teks: _cuacaCache.teks }; // coba lagi 5 menit lagi
+    }
+    return _cuacaCache.teks;
+}
+
+async function kirimKartuMenu(sock, jid, { pushName, isOwner, isAdmin, isGroup }) {
+    const tpl = fs.readFileSync(path.join(KARTU_DIR, 'menu.html'), 'utf8');
+    const fitur = new Set(MENU_SECTIONS.flatMap(sec => sec.items.map(([cmd]) => cmd.split(' ')[0]))).size;
+    const data = {
+        nama:   BOT_NAME,
+        user:   pushName || '',
+        status: isOwner ? '👑 Owner' : isAdmin ? '🛡 Admin grup' : '👤 Member',
+        mode:   isGroup ? '👥 Grup' : '💬 Pribadi',
+        fitur:  String(fitur),
+        mulai:  Date.now() - Math.round(process.uptime() * 1000),
+        cuaca:  await ambilCuaca(),
+        tips:   MENU_SECTIONS.map(sec => `${sec.icon} ${sec.title}: ${[...new Set(sec.items.map(([cmd]) => cmd.split(' ')[0]))].slice(0, 4).join(' ')}`),
+    };
+    // JSON aman ditaruh di <script>: "<" di-escape biar nama user gak bisa nutup tag script.
+    const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    const html = tpl.replace('/*__DATA__*/{}', () => json).replace('__GAMBAR__', () => latarMenu());
+    return kirimGameHtml(sock, jid, html, `${BOT_NAME} · menu`);
+}
+
 // ── CATUR (.chess) ───────────────────────────────────────────────────────────
 //  - lawan bot  : semua jalan di dalam kartu WA (mesin catur ikut ditanam ke HTML).
 //  - lawan orang, hub kartu nyala (HUB_KARTU_PORT + HUB_KARTU_ALAMAT di .env):
@@ -6362,9 +6431,14 @@ async function startBot() {
                 const pushName = msg.pushName || '';
 
                 if (!sub) {
+                    // Kartu info HTML dulu (WA Android); gagal pun menu tetap jalan.
+                    let kartuMenuOk = false;
+                    try { await kirimKartuMenu(sock, jidChat, { pushName, isOwner, isAdmin, isGroup }); kartuMenuOk = true; }
+                    catch (e) { console.warn('[menu] kartu info gagal:', e.message); }
                     try {
-                        await NativeFlow.sendMenuCarousel(sock, jidChat, msg,
-                            menuHeader(pushName) + '\n\n👉 Geser kartunya, terus pencet kategorinya');
+                        await NativeFlow.sendMenuCarousel(sock, jidChat, msg, kartuMenuOk
+                            ? '📂 Pilih kategori, geser kartunya terus pencet\n> atau ketik `.menu <kategori>`'
+                            : menuHeader(pushName) + '\n\n👉 Geser kartunya, terus pencet kategorinya');
                         return;
                     } catch (e) {
                         console.warn('[menu] carousel gagal total, turun ke menu teks:', e.message);
