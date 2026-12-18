@@ -565,7 +565,7 @@ async function bikinStickerBrat(teks, out) {
 //  BALASAN NOTES ALA INSTAGRAM (.ignotes)
 // ============================================================
 // Gambar 1080x1406 kayak screenshot lembar balasan note: di atas deretan note
-// (digelapin), di bawahnya nama · waktu, foto profil bulat + titik, gelembung
+// (digelapin), di bawahnya nama · waktu, foto profil bulat + cincin abu + titik, gelembung
 // note, kolom "Balas ke ...", keyboard 2 baris. Bagian yang tetap (lembar putih,
 // kolom balas + emoji, keyboard) udah jadi di assets/ignotes/template.png
 // (dibikin buat_template.py — angka posisinya harus sama dengan IGN di bawah).
@@ -583,8 +583,9 @@ const IGN = {
     GELAP: '0x14163a@0.6',
     // Lembar balasan
     KEPALA_Y: 478, KEPALA_PX: 38, KEPALA_MAX: 980,       // "nama · N detik" (tengah)
-    AV: 190, AV_X: 112, AV_CY: 640,                        // foto profil bulat
-    TITIK_X: 291, TITIK_Y: 709, TITIK_D: 52, TITIK_DALAM: 40,  // titik di kanan bawah foto
+    AV: 174, AV_X: 120, AV_CY: 640,                        // foto profil bulat (pusat x 207)
+    CELAH: 6, CINCIN: 5, CINCIN_WARNA: '0xb9b9c2',         // cincin abu kayak status yang udah dilihat
+    TITIK_X: 294, TITIK_Y: 718, TITIK_D: 52, TITIK_DALAM: 40,  // titik di kanan bawah foto
     BUB_X: 331, BUB_ATAS: 515, BUB_BAWAH: 782, BUB_GESER: -15,   // gelembung note
     BUB_R: 30, BUB_PADX: 22, BUB_PADY: 16, BUB_TEKS_MAX: 590,
     TEKS_PX: [40, 36, 32, 30, 27, 24, 22], BARIS_MAKS: 4, SPASI: 1.45,
@@ -814,6 +815,9 @@ async function bikinIgNotes({ foto, nama, pesan, detik, out }) {
         { const lbl = `l${graph.length}`; graph.push(`[${last}]drawbox=x=0:y=0:w=iw:h=ih:color=${IGN.GELAP}:t=fill[${lbl}]`); last = lbl; }
         tempel('[0:v]', 0, 0);
         // Lembar balasan: foto profil + titik, gelembung note, teks
+        const dLuar = A + 2 * (IGN.CELAH + IGN.CINCIN), dPutih = A + 2 * IGN.CELAH;
+        lapis(`color=c=${IGN.CINCIN_WARNA}:s=${dLuar}x${dLuar}:d=1,${bulat(dLuar)}`, IGN.AV_X + A / 2 - dLuar / 2, IGN.AV_CY - dLuar / 2);
+        lapis(`color=c=white:s=${dPutih}x${dPutih}:d=1,${bulat(dPutih)}`, IGN.AV_X + A / 2 - dPutih / 2, IGN.AV_CY - dPutih / 2);
         tempel('[av]', IGN.AV_X, IGN.AV_CY - A / 2);
         titik(IGN.TITIK_X, IGN.TITIK_Y, IGN.TITIK_D, IGN.TITIK_DALAM);
         lapis(tumpul(bw, bh, IGN.BUB_R, '0xeceef9'), IGN.BUB_X, by);
