@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tes hub kartu</title>
+<style>
+body{margin:0;background:#14121c;color:#f2eefa;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#app{max-width:460px;margin:0 auto;padding:14px}
+h1{font-size:18px;margin:0 0 4px;color:#ffd36e}
+p{font-size:12px;color:#9d93b8;margin:0 0 12px}
+#st{padding:12px;border-radius:12px;background:#241f33;font-size:15px;font-weight:700;text-align:center}
+pre{white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.4;color:#cfc6e6;background:#1d1a29;border-radius:10px;padding:8px 10px;margin:10px 0 0;max-height:220px;overflow:auto}
+button{width:100%;margin-top:10px;border:0;border-radius:12px;padding:11px 0;font-size:14px;font-weight:800;color:#fff;background:#3a3352}
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Tes hub kartu</h1>
+  <p>Ngecek kartu ini bisa nyambung ke server bot lewat WebRTC (tunnel playit). Screenshot hasilnya.</p>
+  <div id="st">⏳ Nyiapin...</div>
+  <pre id="log"></pre>
+  <button id="ulang">Tes ulang</button>
+</div>
+<script>/*__RTC__*/</script>
+<script>/*__CFG__*/</script>
+<script>
+(function(){
+'use strict';
+var CFG=window.CFG||{}, st=document.getElementById('st'), lg=document.getElementById('log');
+function log(s){lg.textContent=new Date().toTimeString().slice(0,8)+'  '+s+'\n'+lg.textContent}
+if(!window.KartuRTC||!CFG.hub){st.textContent='❌ Kartu ini gak dikirim sama bot yang hub-nya nyala.';return}
+var h=CFG.hub, kon=null, rtt=[], timer=null, mulai=0;
+log('hub '+h.ip+':'+h.port);
+function jalan(){
+  if(kon)kon.tutup();
+  rtt=[]; clearInterval(timer); mulai=Date.now();
+  st.textContent='🔌 Nyambung ke hub...';
+  kon=KartuRTC.sambung(h,{
+    status:function(s,ket){
+      log(s+(ket?' ('+ket+')':''));
+      if(s==='buka'){
+        st.textContent='✅ NYAMBUNG ('+((Date.now()-mulai)/1000).toFixed(1)+' dtk). Ngukur kecepatan...';
+        var n=0; timer=setInterval(function(){if(++n>5){clearInterval(timer);return}kon.kirim({t:'ping',w:Date.now()})},700);
+      }else if(s==='putus'||s==='gagal'){clearInterval(timer);st.textContent=s==='gagal'?'❌ '+ket:'⚠️ Putus, nyoba lagi...'}
+    },
+    pesan:function(m){
+      if(m.t==='pong'&&typeof m.w==='number'){
+        rtt.push(Date.now()-m.w); log('pong '+rtt[rtt.length-1]+' ms');
+        var avg=Math.round(rtt.reduce(function(a,b){return a+b},0)/rtt.length);
+        st.textContent='✅ NYAMBUNG · bolak-balik rata-rata '+avg+' ms ('+rtt.length+'x)';
+      }
+    }
+  });
+}
+document.getElementById('ulang').onclick=jalan;
+jalan();
+})();
+</script>
+</body>
+</html>

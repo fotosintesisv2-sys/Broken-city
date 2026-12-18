@@ -646,12 +646,14 @@ async function kirimGameHtml(sock, jid, html, judul, trustedSources = [], opsi =
 
 // ── CATUR (.chess) ───────────────────────────────────────────────────────────
 //  - lawan bot  : semua jalan di dalam kartu WA (mesin catur ikut ditanam ke HTML).
-//  - lawan orang: kartu WA gak bisa ke internet (dites pakai .tesgame: semua
-//    koneksi keluar diblokir CSP), jadi dua kartu gak mungkin kehubung. Gantinya
-//    tiap pemain dapet LINK halaman catur online (chess.html yang sama, dibuka di
-//    browser). Dua halaman itu kehubung langsung lewat relay ntfy.sh: langkah
-//    satu pemain nyampe ke papan lawan dalam hitungan detik.
-//    Bot cuma ngatur ajakan, ngirim link, dan mantau relay buat ngumumin hasil.
+//  - lawan orang, hub kartu nyala (HUB_KARTU_PORT + HUB_KARTU_ALAMAT di .env):
+//    tiap pemain dapet KARTU papan di chat pribadinya. Kartu WA gak boleh
+//    fetch/WebSocket (CSP connect-src 'none'), tapi WebRTC boleh, jadi kartu
+//    nyambung ke hub di bot ini (kartu-hub.js) lewat tunnel UDP (playit.gg).
+//    Bot yang ngecek tiap langkah & nerusin ke papan lawan + penonton (mode 'kartu').
+//  - lawan orang, hub mati: tiap pemain dapet LINK halaman catur online (chess.html
+//    yang sama, dibuka di browser), dua halaman kehubung lewat relay ntfy.sh, bot
+//    mantau relay buat ngumumin hasil.
 // Game disimpen ke data/catur.json biar gak ilang pas bot restart.
 // Halaman catur dilayani GitHub Pages repo ini (cabang main, folder catur/ = salinan
 // assets/games/chess.html + chess-engine.js). Layanan CDN lain udah dicoba: githack
@@ -662,6 +664,28 @@ const CATUR_RELAY   = (env('CATUR_RELAY') || 'https://ntfy.sh').replace(/\/+$/, 
 const CATUR_FILE    = path.join(__dirname, 'data', 'catur.json');
 const CATUR_AJAK_MS = 5 * 60 * 1000;        // ajakan kedaluwarsa
 const CATUR_DIAM_MS = 6 * 60 * 60 * 1000;   // game dibuang kalau 6 jam gak ada langkah
+// Hub kartu: port UDP lokal yang diterusin tunnel playit, dan alamat tunnel-nya ("host:port").
+const HUB_KARTU_PORT   = parseInt(env('HUB_KARTU_PORT') || '0', 10) || 0;
+const HUB_KARTU_ALAMAT = env('HUB_KARTU_ALAMAT') || '';
+const HUB_KARTU_BIND   = env('HUB_KARTU_BIND') || '127.0.0.1';
+let hubKartu = null;
+let _sockCatur = null;                       // socket WA terakhir (buat ngumumin hasil dari hub)
+const hubNyala = () => !!hubKartu?.aktif;
+function mulaiHubKartu() {
+    if (hubKartu || !HUB_KARTU_PORT || !HUB_KARTU_ALAMAT) return;
+    try {
+        const { KartuHub } = require('./kartu-hub');
+        const h = new KartuHub({ port: HUB_KARTU_PORT, bind: HUB_KARTU_BIND, publik: HUB_KARTU_ALAMAT,
+            dir: path.join(__dirname, 'data'), log: (...a) => console.log(...a) });
+        h.onPesan(pesanHubCatur);
+        h.onTutup(tutupHubCatur);
+        h.mulai();
+        hubKartu = h;
+    } catch (e) {
+        console.warn('🛰 [hub] gak bisa nyala, catur lawan orang pakai link dulu:', e?.message,
+            /node-datachannel/.test(String(e?.message)) ? '→ jalanin: npm i node-datachannel' : '');
+    }
+}
 let _mesinCatur;                             // undefined = belum dicoba dimuat
 function mesinCatur() {
     if (_mesinCatur === undefined) {
@@ -675,8 +699,9 @@ function htmlCatur(cfg) {
     const html = fs.readFileSync(path.join(GAME_DIR, 'chess.html'), 'utf8');
     const mesin = fs.readFileSync(path.join(GAME_DIR, 'chess-engine.js'), 'utf8');
     const setelan = 'window.CFG=' + JSON.stringify(cfg).replace(/</g, '\\u003c') + ';';
+    const rtc = cfg.via === 'rtc' ? fs.readFileSync(path.join(GAME_DIR, 'kartu-rtc.js'), 'utf8') : '';
     // pakai fungsi biar karakter "$" di isi file gak dibaca sebagai pola pengganti
-    return html.replace('/*__ENGINE__*/', () => mesin).replace('/*__CFG__*/', () => setelan);
+    return html.replace('/*__ENGINE__*/', () => mesin).replace('/*__RTC__*/', () => rtc).replace('/*__CFG__*/', () => setelan);
 }
 
 // pemain = { ids:[normNum...], pn:'62..@s.whatsapp.net'|null, lid:'..@lid'|null, jid:<jid buat tag di grup>, nama }
@@ -764,6 +789,96 @@ async function kirimLinkCatur(sock, g, warna, info) {
         return true;
     } catch (e) { console.warn(`♟ [catur] gagal kirim link ke ${dmPemain(aku)}:`, e?.message); return false; }
 }
+/** Kirim kartu papan (mode hub) ke satu chat. warna 'w'/'b' = pemain, null = penonton. Return false kalau gagal. */
+async function kirimKartuCatur(sock, g, warna, ke) {
+    try {
+        const cfg = { mode: 'online', via: 'rtc', hub: await hubKartu.infoKartu(), g: g.id, c: warna || '',
+                      k: warna ? g.kunci[warna] : '', w: namaPemain(g.w), b: namaPemain(g.b) };
+        const judul = warna
+            ? `♟ Catur vs ${namaPemain(g[warna === 'w' ? 'b' : 'w'])} · kamu ${warna === 'w' ? 'putih' : 'hitam'} · buka di WhatsApp Android`
+            : `♟ Nonton catur ${namaPemain(g.w)} vs ${namaPemain(g.b)} · buka di WhatsApp Android`;
+        await kirimGameHtml(sock, ke, htmlCatur(cfg), judul);
+        return true;
+    } catch (e) { console.warn(`♟ [catur] gagal kirim kartu ke ${ke}:`, e?.message); return false; }
+}
+/** Teks hasil kalau posisi game udah selesai (skakmat/remis), null kalau masih jalan. */
+function hasilCatur(C, g) {
+    const s = C.parse(g.fen);
+    return {
+        mate: () => `🏆 Skakmat! ${tagPemain(g[s.turn === 'w' ? 'b' : 'w'])} menang`,
+        stalemate: () => '🤝 Remis: pat (gak ada langkah sah, tapi gak lagi diskak)',
+        draw50: () => '🤝 Remis: 50 langkah tanpa makan bidak / jalanin pion',
+        insufficient: () => '🤝 Remis: bidak yang tersisa gak cukup buat skakmat',
+    }[C.status(s)]?.() || null;
+}
+
+// ── Catur mode kartu: pesan dari kartu lewat hub ──
+// Kartu → bot : {t:'join', g:<id game>, c:'w'|'b'|'' (penonton), k:<kunci pemain>}
+//               {t:'mv', n, u:<uci>, c}   {t:'resign', c}   {t:'sync'}
+// Bot → kartu : {t:'mv', n, u, c, f}  {t:'resign', c}  {t:'hi', c}  {t:'err', why}
+// Tiap kartu nyambung / minta sync, semua langkah dikirim ulang dari awal; kartu
+// nyuekin yang udah dia punya. Langkah cuma diterima dari pemain yang gilirannya,
+// dengan nomor urut yang pas, dan sah menurut mesin catur.
+const ruangCatur   = new Map();   // id game → Set koneksi hub
+const caturSelesai = new Map();   // id game → game yang baru selesai (buat kartu yang nyambung telat)
+function siaranCatur(id, obj) { for (const k of ruangCatur.get(id) || []) k.kirim(obj); }
+function ulangLangkahCatur(k, g) {
+    (g.langkah || []).forEach((u, i) => k.kirim({ t: 'mv', n: i, u, c: i % 2 ? 'b' : 'w' }));
+    if (g.nyerah) k.kirim({ t: 'resign', c: g.nyerah });
+    for (const x of ruangCatur.get(g.id) || []) if (x !== k && x.data.c) k.kirim({ t: 'hi', c: x.data.c });
+}
+function tutupHubCatur(k) {
+    const r = ruangCatur.get(k.data.g);
+    if (r) { r.delete(k); if (!r.size) ruangCatur.delete(k.data.g); }
+}
+function pesanHubCatur(k, m) {
+    const C = mesinCatur();
+    if (!C) return;
+    if (m.t === 'join') {
+        if (k.data.g) return;
+        const id = String(m.g || '');
+        const g = caturData.main.find(x => x.id === id && x.mode === 'kartu') || caturSelesai.get(id);
+        if (!g) { k.kirim({ t: 'err', why: 'Game catur ini udah gak ada.' }); return; }
+        let c = '';
+        if (m.c === 'w' || m.c === 'b') {
+            if (typeof m.k !== 'string' || m.k !== g.kunci[m.c]) { k.kirim({ t: 'err', why: 'Kartu ini bukan punyamu. Minta kartumu: .chess papan' }); return; }
+            c = m.c;
+        }
+        k.data = { g: g.id, c };
+        if (!ruangCatur.has(g.id)) ruangCatur.set(g.id, new Set());
+        ruangCatur.get(g.id).add(k);
+        ulangLangkahCatur(k, g);
+        if (c) { siaranCatur(g.id, { t: 'hi', c }); g.at = Date.now(); }
+        console.log(`♟ [catur] kartu ${k.id} nyambung ke game ${g.id} sebagai ${c ? (c === 'w' ? 'putih' : 'hitam') : 'penonton'}`);
+        return;
+    }
+    const g = caturData.main.find(x => x.id === k.data.g) || caturSelesai.get(k.data.g);
+    if (!g) return;
+    if (m.t === 'sync') { ulangLangkahCatur(k, g); return; }
+    const c = k.data.c;
+    if (!c || !caturData.main.includes(g)) return;          // penonton, atau game udah selesai
+    if (m.t === 'mv') {
+        const s0 = C.parse(g.fen);
+        const mv = m.c === c && m.n === g.n && s0.turn === c && typeof m.u === 'string' ? C.fromUci(s0, m.u) : null;
+        if (!mv) { ulangLangkahCatur(k, g); return; }       // gak sah / ketinggalan: samain papannya
+        const u = C.uci(mv);
+        g.prevFen = g.fen; g.fen = C.fen(C.play(s0, mv)); g.last = u; g.langkah.push(u); g.n++; g.at = Date.now();
+        simpanCatur();
+        siaranCatur(g.id, { t: 'mv', n: g.n - 1, u, c, f: g.fen });
+        const hasil = hasilCatur(C, g);
+        if (hasil) akhiriCatur(_sockCatur, g, hasil).catch(e => console.warn('♟ [catur] gagal nutup game:', e?.message));
+        return;
+    }
+    if (m.t === 'resign') nyerahCatur(_sockCatur, g, c).catch(e => console.warn('♟ [catur] gagal nyerah:', e?.message));
+}
+/** Satu pemain nyerah (dari kartu, halaman, atau .chess nyerah): kabarin papan, umumin ke grup. */
+async function nyerahCatur(sock, g, warna) {
+    if (g.nyerah || !caturData.main.includes(g)) return;
+    g.nyerah = warna;
+    if (g.mode === 'kartu') siaranCatur(g.id, { t: 'resign', c: warna });
+    else await kirimKeRelayCatur(g, { t: 'resign', c: warna }).catch(e => console.warn('♟ [catur] gagal kirim nyerah ke relay:', e?.message));
+    await akhiriCatur(sock, g, `🏳️ ${tagPemain(g[warna])} nyerah. ${tagPemain(g[warna === 'w' ? 'b' : 'w'])} menang!`);
+}
 /** Kirim pesan ke relay game (dipakai buat nyerah dari chat). */
 async function kirimKeRelayCatur(g, obj) {
     const r = await fetch(`${CATUR_RELAY}/${g.topik}`, { method: 'POST', body: JSON.stringify(obj), signal: AbortSignal.timeout(15000) });
@@ -781,6 +896,7 @@ async function pantauCatur(sock) {
     try {
         bersihCatur(sock);
         for (const g of [...caturData.main]) {
+            if (g.mode === 'kartu') continue;               // langkahnya lewat hub, bukan relay
             let teks;
             try {
                 const r = await fetch(`${CATUR_RELAY}/${g.topik}/json?poll=1&since=${g.sejak || 'all'}`, { signal: AbortSignal.timeout(15000) });
@@ -805,31 +921,36 @@ async function pantauCatur(sock) {
             }
             if (nyerah) {
                 const kalah = g[nyerah], menang = g[nyerah === 'w' ? 'b' : 'w'];
+                g.nyerah = nyerah;
                 await akhiriCatur(sock, g, `🏳️ ${tagPemain(kalah)} nyerah. ${tagPemain(menang)} menang!`);
                 continue;
             }
-            const akhir = {
-                mate: () => { const s = C.parse(g.fen); return `🏆 Skakmat! ${tagPemain(g[s.turn === 'w' ? 'b' : 'w'])} menang`; },
-                stalemate: () => '🤝 Remis: pat (gak ada langkah sah, tapi gak lagi diskak)',
-                draw50: () => '🤝 Remis: 50 langkah tanpa makan bidak / jalanin pion',
-                insufficient: () => '🤝 Remis: bidak yang tersisa gak cukup buat skakmat',
-            }[C.status(C.parse(g.fen))];
-            if (akhir) { await akhiriCatur(sock, g, akhir()); continue; }
+            const akhir = hasilCatur(C, g);
+            if (akhir) { await akhiriCatur(sock, g, akhir); continue; }
             if (berubah) simpanCatur();
         }
     } finally { _pantauCaturJalan = false; }
 }
 let _pantauCaturTimer = null;
 function mulaiPantauCatur(sock) {
+    _sockCatur = sock;
+    mulaiHubKartu();
     clearInterval(_pantauCaturTimer);
     _pantauCaturTimer = setInterval(() => pantauCatur(sock).catch(e => console.warn('♟ [catur] pantau error:', e?.message)), 20000);
 }
-function stopPantauCatur() { clearInterval(_pantauCaturTimer); _pantauCaturTimer = null; }
+function stopPantauCatur() { clearInterval(_pantauCaturTimer); _pantauCaturTimer = null; _sockCatur = null; }
 /** Selesaiin game: umumin ke grup & chat pribadi, buang dari daftar. */
 async function akhiriCatur(sock, g, teks) {
+    if (!caturData.main.includes(g)) return;
     caturData.main = caturData.main.filter(x => x !== g);
     simpanCatur();
+    if (g.mode === 'kartu') {
+        // kartu yang nyambung telat masih bisa liat posisi akhirnya selama 1 jam
+        caturSelesai.set(g.id, g);
+        setTimeout(() => { caturSelesai.delete(g.id); }, 60 * 60 * 1000).unref?.();
+    }
     const isi = `♟ *Catur selesai*\n${teks}\n\n${tagPemain(g.w)} (putih) vs ${tagPemain(g.b)} (hitam) · ${Math.ceil(g.n / 2)} langkah`;
+    if (!sock) { console.warn('♟ [catur] WA lagi putus, hasil gak diumumin:', teks); return; }
     await sock.sendMessage(g.gid, { text: isi, mentions: [g.w.jid, g.b.jid].filter(Boolean) })
         .catch(e => console.warn('♟ [catur] gagal umumin ke grup:', e?.message));
 }
@@ -7717,6 +7838,23 @@ async function startBot() {
             //  1/2 = trusted_sources diisi (pakai skema / domain doang) → di HP: tetep diblokir
             //  3   = + url https (origin halaman), bentuk dari fork Baileys Yudzxml
             //  4   = sama kayak 3, tapi HTML-nya di lembar bawah (embedded_screens)
+            // .tesgame hub — kartu yang nyambung ke hub kartu (WebRTC lewat tunnel) & ngukur kecepatannya.
+            if (lower === '.tesgame hub') {
+                if (!hubNyala()) {
+                    await balas('🛰 Hub kartu belum nyala. Isi HUB_KARTU_PORT & HUB_KARTU_ALAMAT di .env, `npm i node-datachannel`, terus restart bot. Cek log pm2 kalau udah diisi tapi masih mati.');
+                    return;
+                }
+                const cdG = cooldown(senderNum, 'game', CD.game);
+                if (cdG) { await balas(tunggu(cdG)); return; }
+                try {
+                    const info = await hubKartu.infoKartu();
+                    const html = fs.readFileSync(path.join(GAME_DIR, 'tes-hub.html'), 'utf8')
+                        .replace('/*__RTC__*/', () => fs.readFileSync(path.join(GAME_DIR, 'kartu-rtc.js'), 'utf8'))
+                        .replace('/*__CFG__*/', () => 'window.CFG=' + JSON.stringify({ hub: info }) + ';');
+                    await kirimGameHtml(sock, jidChat, html, `🛰 Tes hub kartu · ${info.ip}:${info.port}`);
+                } catch (e) { console.warn('🛰 [hub] gagal kirim tes:', e?.stack || e); await balas(gagal(e, 'kirim kartu tes hub')); }
+                return;
+            }
             const tesTrusted = /^\.tesgame\s+([1-4])$/.exec(lower);
             if (tesTrusted) {
                 const cdG = cooldown(senderNum, 'game', CD.game);
@@ -7749,7 +7887,7 @@ async function startBot() {
 
             // .chess — catur. bot = lawan bot di kartu (di chat ini), @orang = ngajak main,
             // terima/tolak/batal = jawab ajakan, papan = kirim ulang papan, nyerah.
-            // Langkah multiplayer masuk lewat .cm (di bawah).
+            // Langkah multiplayer jalan di papannya sendiri (kartu lewat hub / halaman lewat relay).
             if (/^\.(chess|catur)(\s|$)/.test(lower)) {
                 const C = mesinCatur();
                 if (!C) { await balas('❌ File mesin caturnya gak ada (assets/games/chess-engine.js). Download ulang dulu.'); return; }
@@ -7778,9 +7916,30 @@ async function startBot() {
                     const [w, b] = Math.random() < 0.5 ? [ajak.dari, ajak.ke] : [ajak.ke, ajak.dari];
                     const g = { id: randomBytes(4).toString('hex'), topik: 'akb' + randomBytes(10).toString('hex'), gid: ajak.gid, w, b,
                                 fen: C.START, prevFen: null, last: null, n: 0, sejak: null, mulai: Date.now(), at: Date.now() };
+                    if (hubNyala()) {
+                        g.mode = 'kartu'; g.langkah = [];
+                        g.kunci = { w: randomBytes(12).toString('hex'), b: randomBytes(12).toString('hex') };
+                    }
                     caturData.ajak = caturData.ajak.filter(a => !samaOrang(a.dari, w) && !samaOrang(a.dari, b) && !samaOrang(a.ke, w) && !samaOrang(a.ke, b));
                     caturData.main.push(g);
                     simpanCatur();
+                    if (g.mode === 'kartu') {
+                        const okW = await kirimKartuCatur(sock, g, 'w', dmPemain(w));
+                        const okB = await kirimKartuCatur(sock, g, 'b', dmPemain(b));
+                        const gagalKirim = [!okW && w, !okB && b].filter(Boolean);
+                        await sock.sendMessage(g.gid, { text: kartu('♟ CATUR MULAI', [
+                            `♔ Putih  ${tagPemain(w)}`,
+                            `♚ Hitam  ${tagPemain(b)}`,
+                            '',
+                            'Kartu papan udah dikirim ke chat pribadi kalian. Papannya langsung kehubung, putih jalan duluan.',
+                            ...gagalKirim.map(p => `⚠️ Kartu buat ${tagPemain(p)} gak kekirim. Chat bot dulu, terus ketik .chess papan`),
+                            '',
+                            '👀 Kartu buat nonton ada di bawah.',
+                        ], 'kartu game cuma kebuka di WhatsApp Android · hasilnya diumumin di sini · nyerah: tombol di kartu atau .chess nyerah'),
+                        mentions: [w.jid, b.jid].filter(Boolean) }).catch(e => console.warn('♟ [catur] gagal umumin:', e?.message));
+                        await kirimKartuCatur(sock, g, null, g.gid);
+                        return;
+                    }
                     const okW = await kirimLinkCatur(sock, g, 'w', 'Kamu jalan duluan.');
                     const okB = await kirimLinkCatur(sock, g, 'b', `Tunggu ${namaPemain(w)} jalan duluan.`);
                     const gagalKirim = [!okW && w, !okB && b].filter(Boolean);
@@ -7816,9 +7975,8 @@ async function startBot() {
                     if (!ada) { await balas('🤷 Kamu lagi gak main catur.'); return; }
                     const { g, warna } = ada;
                     const lawan = g[warna === 'w' ? 'b' : 'w'];
-                    // kabarin halaman catur yang lagi kebuka biar ikut nampilin hasilnya
-                    await kirimKeRelayCatur(g, { t: 'resign', c: warna }).catch(e => console.warn('♟ [catur] gagal kirim nyerah ke relay:', e?.message));
-                    await akhiriCatur(sock, g, `🏳️ ${tagPemain(g[warna])} nyerah. ${tagPemain(lawan)} menang!`);
+                    // kabarin papan yang lagi kebuka (kartu lewat hub / halaman lewat relay) biar ikut nampilin hasilnya
+                    await nyerahCatur(sock, g, warna);
                     sock.sendMessage(dmPemain(lawan), { text: `🏆 ${namaPemain(g[warna])} nyerah, kamu menang catur!` }).catch(() => {});
                     if (jidChat !== g.gid) await balas('🏳️ Oke, kamu nyerah. Hasilnya udah diumumin di grup.');
                     return;
@@ -7829,6 +7987,13 @@ async function startBot() {
                     if (!ada) { await balas('🤷 Kamu lagi gak main catur.'); return; }
                     const { g, warna } = ada;
                     gabungPemain(g[warna], aku); simpanCatur();
+                    if (g.mode === 'kartu') {
+                        if (!hubNyala()) { await balas('❌ Server papan bot lagi mati, kartunya gak bisa nyambung. Bilang ke owner bot.'); return; }
+                        const ok = await kirimKartuCatur(sock, g, warna, dmPemain(g[warna]));
+                        if (!ok) await balas('❌ Kartunya gak kekirim ke chat pribadimu. Chat bot dulu (kirim apa aja), terus coba lagi.');
+                        else if (isGroup) await balas('📨 Kartu papannya udah dikirim ke chat pribadimu.');
+                        return;
+                    }
                     const ok = await kirimLinkCatur(sock, g, warna, 'Link papanmu (yang sama kayak sebelumnya).');
                     if (!ok) await balas('❌ Link-nya gak kekirim ke chat pribadimu. Chat bot dulu (kirim apa aja), terus coba lagi.');
                     else if (isGroup) await balas('📨 Link papannya udah dikirim ke chat pribadimu.');
@@ -7850,7 +8015,7 @@ async function startBot() {
                         `${tagPemain(aku)} ngajak ${tagPemain(lawan)} main catur!`,
                         '',
                         `${tagPemain(lawan)}, ketik *.chess terima* atau *.chess tolak*`,
-                    ], 'berlaku 5 menit · tiap pemain dapet link papan di chat pribadi, papannya langsung kehubung'),
+                    ], `berlaku 5 menit · tiap pemain dapet ${hubNyala() ? 'kartu' : 'link'} papan di chat pribadi, papannya langsung kehubung`),
                     mentions: [aku.jid, lawan.jid].filter(Boolean) }, { quoted: msg });
                     logBot(s);
                     return;
@@ -7860,9 +8025,12 @@ async function startBot() {
                     '`.chess bot`  lawan bot, main di chat ini',
                     '`.chess @orang`  ajak orang (di grup)',
                     '`.chess terima` / `.chess tolak`  jawab ajakan',
-                    '`.chess papan`  minta link papanmu lagi',
+                    '`.chess papan`  minta papanmu dikirim lagi',
                     '`.chess nyerah`  ngaku kalah',
-                ], 'lawan orang: tiap pemain dapet link halaman catur di chat pribadi, papannya langsung kehubung\nlawan bot: kartu game, cuma kebuka di WhatsApp Android'));
+                ], (hubNyala()
+                    ? 'lawan orang: tiap pemain dapet kartu papan di chat pribadi, papannya langsung kehubung'
+                    : 'lawan orang: tiap pemain dapet link halaman catur di chat pribadi, papannya langsung kehubung')
+                    + '\nkartu game cuma kebuka di WhatsApp Android'));
                 return;
             }
 
