@@ -663,10 +663,11 @@ function kanvasFF(W, H, warna = 'white') {
         bulat: (d) => `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*clip(${d / 2}-hypot(X-${d / 2 - 0.5},Y-${d / 2 - 0.5})+0.5,0,1)'`,
         /** Sumber: kotak w×h warna polos dengan sudut tumpul r. */
         tumpul(w, h, r, warnaIsi) {
-            r = Math.min(r, h / 2);
-            return `color=c=${warnaIsi}:s=${w}x${h}:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
-                `a='255*clip(${r}+0.5-hypot(max(0,max(${r}-X,X-(W-1-${r}))),max(0,max(${r}-Y,Y-(H-1-${r})))),0,1)'`;
+            return `color=c=${warnaIsi}:s=${w}x${h}:d=1,${kv.sudut(Math.min(r, h / 2))}`;
         },
+        /** Filter: sudut tumpul r px (alpha di luar sudut = 0). */
+        sudut: (r) => `format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
+            `a='255*clip(${r}+0.5-hypot(max(0,max(${r}-X,X-(W-1-${r}))),max(0,max(${r}-Y,Y-(H-1-${r})))),0,1)'`,
         /** Sumber: foto bulat d px; tanpa foto → bulatan abu + huruf depan nama. */
         fotoBulat(foto, nama, d, warnaKosong = '0xc5c7d0') {
             if (foto) return `[${kv.input(foto)}:v]scale=${d}:${d}:force_original_aspect_ratio=increase,crop=${d}:${d},setsar=1,${kv.bulat(d)}`;
@@ -1009,35 +1010,73 @@ const WAI = {
     JAM_PX: 20, JAM_SELA: 25, JAM_DARI_BAWAH: 21, JAM_TURUN: 22, JAM_WARNA: '0x9b9fa0',
     REAKSI_X: 29, REAKSI_ATAS: 129,          // waiphone_reaksi.png: 584x109, atasnya 129px di atas gelembung
     TEKS_MAKS: 300,
+    // pesan gambar: gambar selebar GBR_W di dalam gelembung (pinggiran GBR_PAD), caption di bawahnya
+    GBR_W: 420, GBR_PAD: 6, GBR_R: 13, GBR_MIN_H: 160, GBR_CAP_ATAS: 2, GBR_BARIS_MAKS: 5,
+    BUB_MAX_H: 440,                          // biar bar emoji gak lewat atas layar (atasnya ≥ 50px)
 };
 /** Jam WIB gaya iPhone 12 jam, mis. "2.01 PM" (tanpa Intl, biar aman di Node tanpa data zona waktu). */
 const jamIphone = () => {
     const d = new Date(Date.now() + 7 * 3600e3), j = d.getUTCHours();
     return `${j % 12 || 12}.${String(d.getUTCMinutes()).padStart(2, '0')} ${j < 12 ? 'AM' : 'PM'}`;
 };
-async function bikinWaIphone({ teks, jam, out }) {
+/** Ukuran gambar [lebar, tinggi] lewat ffprobe. */
+async function ukuranGambar(p) {
+    const stdout = await execFileP('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+        '-of', 'csv=p=0:s=x', p], { timeout: 20000 });
+    const [w, h] = String(stdout).trim().split('x').map(Number);
+    if (!(w > 0 && h > 0)) throw new Error('ukuran gambarnya gak kebaca');
+    return [w, h];
+}
+/**
+ * @param {{teks: string, jam: string, gambar?: string|null, out: string}} o
+ *        gambar = path gambar (pesan gambar, teks jadi caption; teks boleh kosong).
+ */
+async function bikinWaIphone({ teks, jam, gambar = null, out }) {
     const tpl = LAYAR_FILE('waiphone.jpg'), reaksi = LAYAR_FILE('waiphone_reaksi.png');
-    const [P, J] = await Promise.all([
-        susunParagraf(teks, { font: FONT_INTER, px: WAI.TEKS_PX, maksW: WAI.TEKS_MAX, maksBaris: WAI.BARIS_MAKS,
-            spasi: WAI.SPASI, kaliSpasi: WAI.KALI_SPASI }),
+    const gbw = WAI.GBR_W + WAI.GBR_PAD * 2;                   // lebar gelembung pesan gambar
+    const teksMax = gambar ? gbw - WAI.PAD_KIRI - WAI.PAD_KANAN : WAI.TEKS_MAX;
+    const [P, J, uk] = await Promise.all([
+        teks ? susunParagraf(teks, { font: FONT_INTER, px: WAI.TEKS_PX, maksW: teksMax,
+            maksBaris: gambar ? WAI.GBR_BARIS_MAKS : WAI.BARIS_MAKS, spasi: WAI.SPASI, kaliSpasi: WAI.KALI_SPASI,
+            errPanjang: gambar ? 'captionnya kepanjangan buat pesan gambar' : undefined }) : null,
         ignUkur(jam, FONT_INTER, WAI.JAM_PX),
+        gambar ? ukuranGambar(gambar) : null,
     ]);
     // Jam nempel di kanan baris terakhir kalau muat; kalau gak, turun ke bawah.
-    const akhir = P.lebar[P.lebar.length - 1] + WAI.JAM_SELA + J.w;
-    const sebaris = akhir <= WAI.TEKS_MAX;
-    const isiW = Math.max(P.lebarMaks, sebaris ? akhir : J.w);
-    const bw = Math.round(isiW + WAI.PAD_KIRI + WAI.PAD_KANAN);
-    const bh = Math.round(P.tinggi + WAI.PAD_Y * 2 + (sebaris ? 0 : WAI.JAM_TURUN));
+    const akhir = P ? P.lebar[P.lebar.length - 1] + WAI.JAM_SELA + J.w : 0;
+    const sebaris = akhir <= teksMax;
+    const tinggiTeks = P ? Math.round(P.tinggi + (sebaris ? 0 : WAI.JAM_TURUN)) : 0;
+    let bw, bh, gh = 0;
+    if (gambar) {
+        // tinggi gambar ikut rasio aslinya, dipotong (tengah) kalau kepanjangan
+        const atasTeks = P ? WAI.GBR_CAP_ATAS + tinggiTeks + WAI.PAD_Y : WAI.GBR_PAD;
+        const maksGh = WAI.BUB_MAX_H - WAI.GBR_PAD - atasTeks;
+        gh = Math.round(Math.max(WAI.GBR_MIN_H, Math.min(maksGh, WAI.GBR_W * uk[1] / uk[0])));
+        bw = gbw;
+        bh = WAI.GBR_PAD + gh + atasTeks;
+    } else {
+        bw = Math.round(Math.max(P.lebarMaks, sebaris ? akhir : J.w) + WAI.PAD_KIRI + WAI.PAD_KANAN);
+        bh = tinggiTeks + WAI.PAD_Y * 2;
+    }
     const by = WAI.BUB_BAWAH - bh;
     const ops = [];
-    opsParagraf(ops, P, WAI.BUB_X + WAI.PAD_KIRI, by + WAI.PAD_Y, 'white');
-    await opsSebaris(ops, jam, { font: FONT_INTER, px: WAI.JAM_PX, x: WAI.BUB_X + bw - WAI.PAD_KANAN - J.w,
-        y: WAI.BUB_BAWAH - WAI.JAM_DARI_BAWAH, warna: WAI.JAM_WARNA, rata: 'kiri' });
+    if (P) opsParagraf(ops, P, WAI.BUB_X + WAI.PAD_KIRI, gambar ? by + WAI.GBR_PAD + gh + WAI.GBR_CAP_ATAS : by + WAI.PAD_Y, 'white');
+    if (gambar && !P) {
+        // tanpa caption: jam putih di pojok kanan bawah gambar (pakai bayangan biar kebaca)
+        const jx = WAI.BUB_X + bw - WAI.GBR_PAD - 14 - J.w, jy = by + WAI.GBR_PAD + gh - 18;
+        for (const [d, warna] of [[1, '0x000000'], [0, 'white']])
+            await opsSebaris(ops, jam, { font: FONT_INTER, px: WAI.JAM_PX, x: jx + d, y: jy + d, warna, rata: 'kiri' });
+    } else {
+        await opsSebaris(ops, jam, { font: FONT_INTER, px: WAI.JAM_PX, x: WAI.BUB_X + bw - WAI.PAD_KANAN - J.w,
+            y: WAI.BUB_BAWAH - WAI.JAM_DARI_BAWAH, warna: WAI.JAM_WARNA, rata: 'kiri' });
+    }
     const kv = kanvasFF(WAI.W, WAI.H, 'black');
     try {
         kv.gambar(tpl);
         kv.gambar(reaksi, WAI.REAKSI_X, by - WAI.REAKSI_ATAS);
         kv.lapis(kv.tumpul(bw, bh, WAI.BUB_R, WAI.BUB_WARNA), WAI.BUB_X, by);
+        if (gambar) kv.lapis(`[${kv.input(gambar)}:v]scale=${WAI.GBR_W}:${gh}:force_original_aspect_ratio=increase,` +
+            `crop=${WAI.GBR_W}:${gh},setsar=1,${kv.sudut(WAI.GBR_R)}`, WAI.BUB_X + WAI.GBR_PAD, by + WAI.GBR_PAD);
         await kv.tulis(ops);
         return await kv.simpan(out);
     } finally { kv.bersih(); }
@@ -10120,7 +10159,7 @@ async function startBot() {
                     tiktokqc: caraPakai('.tiktokqc <teks>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .tiktokqc hai guys\n' +
                         '> tanpa foto = foto profil WA kamu'),
                     waiphone: caraPakai('.waiphone <teks>', 'Contoh: .waiphone km g kangen aku\n' +
-                        '> jamnya ikut jam sekarang (WIB)'),
+                        '> kirim/reply gambar = pesan gambar (teksnya jadi caption, boleh kosong) · jamnya ikut jam sekarang (WIB)'),
                     mlrank: caraPakai('.mlrank <nickname> | <bintang>', 'Kirim/reply foto (jadi foto profilnya). Contoh: .mlrank Lemon | 250\n' +
                         '> tanpa nickname = nama WA kamu · bintang boleh gak diisi (diacak)'),
                 }[cmdLayar];
@@ -10144,7 +10183,8 @@ async function startBot() {
                     if (b && !/^\d{1,4}$/.test(b)) { await balas('❌ Bintangnya angka aja, 0 sampai 9999. Contoh: .mlrank Lemon | 250'); return; }
                     bintang = b ? Number(b) : 100 + Math.floor(Math.random() * 400);
                 } else teks = isi;
-                if (!['sleepcall', 'mlrank'].includes(cmdLayar) && !teks) { await balas(bantuan); return; }
+                const pakaiGambar = cmdLayar === 'waiphone' && (isImage || isQImage);   // .waiphone: pesan gambar, teks = caption
+                if (!['sleepcall', 'mlrank'].includes(cmdLayar) && !teks && !pakaiGambar) { await balas(bantuan); return; }
                 const maksNama = { sleepcall: SLC.NAMA_MAKS, mlrank: ML.NAMA_MAKS }[cmdLayar] || IGS.NAMA_MAKS;
                 const maksTeks = { tiktokqc: TQC.TEKS_MAKS, waiphone: WAI.TEKS_MAKS }[cmdLayar] || IGS.TEKS_MAKS;
                 if ([...nama].length > maksNama) { await balas(`❌ Namanya kepanjangan, maksimal ${maksNama} huruf.`); return; }
@@ -10156,7 +10196,14 @@ async function startBot() {
                 const out = tmp('jpg');
                 try {
                     if (cmdLayar === 'waiphone') {
-                        await bikinWaIphone({ teks, jam: jamIphone(), out });
+                        let gambar = null;
+                        if (pakaiGambar) {
+                            const buf = await getImageBuffer();
+                            if (!buf) { clean(out); await balas('❌ Gambarnya gak kebaca, coba kirim ulang'); return; }
+                            gambar = foto = tmp('jpg');   // foto dibersihin di finally
+                            fs.writeFileSync(gambar, buf);
+                        }
+                        await bikinWaIphone({ teks, jam: jamIphone(), gambar, out });
                         await kirimGambar(out, '📱 *WA iPhone*');
                         return;
                     }
