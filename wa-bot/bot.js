@@ -2729,6 +2729,109 @@ function lamaMute(det) {
 }
 
 /** Bot admin di grup ini? null = gak bisa dipastiin. */
+// ============================================================
+//  ANTI RANJAU (.antiranjau) — stiker bersuara gak senonoh / bikin budek
+// ============================================================
+// Mode per grup (disimpen di data/antiaudio.json, gak ilang pas restart):
+//   'on'    → stiker bersuara dicek: suaranya kencang + dominan frekuensi tinggi
+//             (khas audio "earrape"), atau stikernya udah ditandai admin
+//   'semua' → semua stiker bersuara dihapus
+// Yang kena: pesannya dihapus (bot harus admin), video peringatan dikirim,
+// pengirim di-mute 5 detik; kirim lagi (selama di-mute, atau ≤30 menit
+// setelahnya) → mute 10 menit. Owner & admin grup gak dicek.
+// CATATAN JUJUR: bot gak bisa "ngerti" isi suara (misal desahan). Yang bisa:
+// ngukur kencang/frekuensi tinggi, cocokin stiker yang udah ditandai admin
+// (stiker yang diteruskan isinya sama persis), atau larang semua stiker bersuara.
+const ANTIAUDIO_FILE = path.join(__dirname, 'data', 'antiaudio.json');
+let antiAudio = { grup: {}, blok: {} };   // grup: { [gid]: 'on'|'semua' }, blok: { [hash]: { t, by } }
+try {
+    if (fs.existsSync(ANTIAUDIO_FILE)) {
+        const d = JSON.parse(fs.readFileSync(ANTIAUDIO_FILE, 'utf8')) || {};
+        antiAudio = { grup: d.grup || {}, blok: d.blok || {} };
+    }
+} catch (e) { console.warn('[antiaudio] data/antiaudio.json rusak, mulai dari kosong:', e.message); }
+function simpanAntiAudio() {
+    try {
+        fs.mkdirSync(path.dirname(ANTIAUDIO_FILE), { recursive: true });
+        fs.writeFileSync(ANTIAUDIO_FILE, JSON.stringify(antiAudio));
+    } catch (e) { console.warn('[antiaudio] gagal simpan:', e.message); }
+}
+const AA_MUTE_AWAL   = 5;                // detik
+const AA_MUTE_LANJUT = 10 * 60;          // detik
+const AA_RESET_MS    = 30 * 60 * 1000;   // pelanggaran lebih lama dari ini dianggap baru lagi
+const AA_VIDEO       = path.join(__dirname, 'assets', 'media', 'flag.mp4');
+// Batas "kencang frekuensi tinggi" (volumedetect, dB). Dari tes: audio normal
+// (musik, suara orang, video TikTok) bagian >3 kHz-nya -19..-29 dB dan 10–15 dB
+// di bawah total; audio earrape/derau -6..-8 dB, cuma 3–5 dB di bawah total.
+const AA_HF_MIN = -12, AA_HF_REL_MIN = -6;
+const _aaPelanggaran = new Map();        // `${gid}|${num}` → { n, t }
+const _aaVideo = new Map();              // `${gid}|${num}` → waktu video peringatan terakhir
+const AA_VIDEO_JEDA_MS = 20 * 1000;      // stiker beruntun: video 1x, sisanya teks
+
+/** Stiker bersuara dari isi pesan → { sticker, audio } atau null. */
+function audioStikerDari(m) {
+    const st = normalizeMessageContent(m)?.audioStickerMessage?.message?.stickerMessage;
+    return st?.audioMessage ? { sticker: st, audio: st.audioMessage } : null;
+}
+/** Sidik stiker bersuara: hash file audionya (sama persis kalau stikernya diteruskan). */
+function sidikAudioStiker(as) {
+    const h = as?.audio?.fileSha256 || as?.sticker?.fileSha256;
+    return h && h.length ? Buffer.from(h).toString('base64') : null;
+}
+/** Ukur suara: total & bagian >3 kHz. Return { mean, max, hf, rel, kena }. */
+async function ukurAudioKencang(file) {
+    const vd = async (af) => {
+        const o = await cmd(`ffmpeg -hide_banner -nostats -t 15 -i "${file}" -af "${af}volumedetect" -f null - 2>&1`);
+        const g = (k) => { const m = o.match(new RegExp(`${k}_volume: (-?[\\d.]+|-inf) dB`)); return m ? (m[1] === '-inf' ? -99 : parseFloat(m[1])) : NaN; };
+        return { mean: g('mean'), max: g('max') };
+    };
+    const [all, hfP] = await Promise.all([vd('aformat=channel_layouts=mono,'), vd('aformat=channel_layouts=mono,highpass=f=3000,highpass=f=3000,')]);
+    if (!Number.isFinite(all.mean) || !Number.isFinite(hfP.mean)) throw new Error('suaranya gak kebaca');
+    const rel = hfP.mean - all.mean;
+    return { mean: all.mean, max: all.max, hf: hfP.mean, rel, kena: hfP.mean >= AA_HF_MIN && rel >= AA_HF_REL_MIN };
+}
+
+/**
+ * Tindak stiker yang kena anti-audio: hapus, mute (5 dtk, atau 10 menit kalau
+ * ngulang), kirim video peringatan + tag pengirimnya.
+ */
+async function hukumAntiAudio(sock, { msg, gid, jid, num, altNum, alasan }) {
+    const now = Date.now();
+    const k = `${gid}|${num}`;
+    const lalu = _aaPelanggaran.get(k);
+    const ke = lalu && now - lalu.t < AA_RESET_MS ? lalu.n + 1 : 1;
+    _aaPelanggaran.set(k, { n: ke, t: now });
+    if (_aaPelanggaran.size > 2000) _aaPelanggaran.delete(_aaPelanggaran.keys().next().value);
+    const detik = ke >= 2 ? AA_MUTE_LANJUT : AA_MUTE_AWAL;
+
+    const botAdmin = await botAdminDi(sock, gid);
+    if (botAdmin) await sock.sendMessage(gid, { delete: msg.key }).catch(e => console.warn('[antiaudio] gagal hapus:', e?.message));
+    const ids = [...new Set([num, altNum].filter(Boolean))];
+    (muteData[gid] ||= {})[jid] = { ids, until: now + detik * 1000, by: 'antiaudio' };
+    simpanMute();
+    console.log(`[antiaudio] ${fmtJidNum(jid)} di ${gid}: ${alasan} · pelanggaran ke-${ke} · mute ${detik} dtk`);
+
+    const caption = [
+        '🚨 *ANTI RANJAU*',
+        `@${jidUser(jid)} ${alasan}.`,
+        botAdmin ? '🗑 Stikernya udah aku hapus.' : '⚠️ Stikernya gak bisa aku hapus, aku belum admin di grup ini.',
+        `🔇 Di-mute *${lamaMute(detik)}*${ke === 1 ? `. Kalau masih ngirim, mute ${lamaMute(AA_MUTE_LANJUT)}.` : '.'}`,
+    ].join('\n');
+    const vTerakhir = _aaVideo.get(k) || 0;
+    try {
+        if (now - vTerakhir < AA_VIDEO_JEDA_MS) {
+            await sock.sendMessage(gid, { text: caption, mentions: [jid] });
+            return;
+        }
+        _aaVideo.set(k, now);
+        if (_aaVideo.size > 2000) _aaVideo.delete(_aaVideo.keys().next().value);
+        await sock.sendMessage(gid, { video: fs.readFileSync(AA_VIDEO), caption, mentions: [jid] });
+    } catch (e) {
+        console.warn('[antiaudio] video gagal, kirim teks:', e?.message);
+        await sock.sendMessage(gid, { text: caption, mentions: [jid] }).catch(() => {});
+    }
+}
+
 async function botAdminDi(sock, gid) {
     try {
         const self = [sock.user?.id, sock.user?.lid, CFG.BOT_NUMBER, CFG.BOT_LID].filter(Boolean).map(normNum);
@@ -5550,6 +5653,7 @@ const MENU_SECTIONS = [
         ['.setdesc <teks>',  'Ganti deskripsi'],
         ['.antilink on/off', 'Kick otomatis yang kirim link'],
         ['.antibug on/off',  'Hapus pesan bug & keluarin pengirimnya'],
+        ['.antiranjau on/off', 'Hapus stiker bersuara kencang/gak senonoh + mute pengirimnya (.antiranjau buat opsi lain)'],
         ['.gen on/off',      'Nyalain/matiin .gen di grup'],
         ['.antispam on/off', 'Warn otomatis yang spam'],
         ['.warn @user',      'Kasih warn'],
@@ -6132,8 +6236,18 @@ async function startBot() {
             // Sengaja sebelum await apa pun (cek admin dll) biar pesannya cepet ilang.
             // Command dari orang yang di-mute juga gak dijalanin.
             // key.participantAlt (Baileys 7) = ID lain pengirim (LID ↔ nomor), ikut dicek.
-            if (isGroup && !msg.key.fromMe && !isOwner &&
-                (cariMute(jidChat, senderNum) || (msg.key.participantAlt && cariMute(jidChat, normNum(msg.key.participantAlt))))) {
+            const muteKena = isGroup && !msg.key.fromMe && !isOwner &&
+                (cariMute(jidChat, senderNum) || (msg.key.participantAlt && cariMute(jidChat, normNum(msg.key.participantAlt))));
+            if (muteKena) {
+                // Lagi di-mute 5 detik dari anti-audio tapi masih ngirim stiker bersuara
+                // → langsung naik jadi mute 10 menit (+ video peringatan lagi).
+                if (muteKena.by === 'antiaudio' && antiAudio.grup[jidChat] && audioStikerDari(mc) &&
+                    muteKena.until - Date.now() < AA_MUTE_LANJUT * 1000 / 2) {
+                    await hukumAntiAudio(sock, { msg, gid: jidChat, jid: rawSenderJid, num: senderNum,
+                        altNum: msg.key.participantAlt ? normNum(msg.key.participantAlt) : '',
+                        alasan: 'masih ngirim stiker bersuara pas lagi di-mute' });
+                    return;
+                }
                 const jenis = Object.keys(mc).filter(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage');
                 // protocolMessage (hapus/edit/setelan) & reaksi bukan pesan yang bisa dihapus.
                 if (jenis.some(k => k !== 'protocolMessage' && k !== 'reactionMessage')) {
@@ -6143,6 +6257,32 @@ async function startBot() {
                 return;
             }
             const isAdmin   = isGroup ? await isSenderAdmin(sock, jidChat, rawSenderJid) : false;
+
+            // ── ANTI AUDIO: cek stiker bersuara (lihat hukumAntiAudio) ──────
+            const aaMode = isGroup && !msg.key.fromMe && !isOwner && !isAdmin ? antiAudio.grup[jidChat] : null;
+            const aaStiker = aaMode ? audioStikerDari(mc) : null;
+            if (aaStiker) {
+                let alasan = null;
+                const sidik = sidikAudioStiker(aaStiker);
+                if (aaMode === 'semua') alasan = 'stiker bersuara lagi dilarang di grup ini';
+                else if (sidik && antiAudio.blok[sidik]) alasan = 'ngirim stiker bersuara yang udah ditandai admin';
+                else {
+                    const f = tmp('ogg');
+                    try {
+                        fs.writeFileSync(f, await downloadBuffer({ message: { audioMessage: aaStiker.audio }, key: msg.key }, aaStiker.audio, 'audio'));
+                        const u = await ukurAudioKencang(f);
+                        if (u.kena) alasan = 'ngirim stiker bersuara kencang frekuensi tinggi';
+                        console.log(`[antiaudio] cek ${fmtJidNum(rawSenderJid)}: total ${u.mean} dB, >3kHz ${u.hf} dB (${u.rel.toFixed(1)}) → ${u.kena ? 'KENA' : 'aman'}`);
+                    } catch (e) {
+                        console.warn('[antiaudio] gagal ngecek audio stiker:', e?.message);
+                    } finally { clean(f); }
+                }
+                if (alasan) {
+                    await hukumAntiAudio(sock, { msg, gid: jidChat, jid: rawSenderJid, num: senderNum,
+                        altNum: msg.key.participantAlt ? normNum(msg.key.participantAlt) : '', alasan });
+                    return;
+                }
+            }
 
             if (!chatHistory[jidChat]) chatHistory[jidChat] = [];
 
@@ -9282,6 +9422,83 @@ async function startBot() {
                 return;
             }
 
+            // .antiranjau — stiker bersuara gak senonoh / kencang (lihat hukumAntiAudio).
+            // Semua sub-perintah khusus admin grup & owner.
+            const aaCmd = /^\.antiranjau(\s|$)/.test(lower) ? lower.replace(/^\.antiranjau\s*/, '').trim() : null;
+            if (aaCmd !== null) {
+                if (!isGroup) { await balas('👥 Ini cuma bisa di grup.'); return; }
+                if (!(isOwner || isAdmin)) { await balas('🙅 Ini khusus admin grup'); return; }
+                const ci = mc.extendedTextMessage?.contextInfo;
+                const mode = antiAudio.grup[jidChat] || 'off';
+                if (aaCmd === '' ) {
+                    await balas(kartu('💣 ANTI RANJAU', [
+                        `Status  *${{ on: '🟢 nyala', semua: '🔴 semua stiker bersuara dilarang', off: '⚪ mati' }[mode]}*`,
+                        '',
+                        '`.antiranjau on`  hapus stiker bersuara yang kencang frekuensi tinggi + yang ditandai',
+                        '`.antiranjau semua`  hapus SEMUA stiker bersuara',
+                        '`.antiranjau off`  matiin',
+                        '`.antiranjau tandai`  (reply stikernya) stiker itu selalu dihapus',
+                        '`.antiranjau lepas`  (reply stikernya) cabut tandanya',
+                        '`.antiranjau cek`  (reply stikernya) liat hasil ukur suaranya',
+                    ], `yang kena: stikernya dihapus, pengirim di-mute ${lamaMute(AA_MUTE_AWAL)}, ngulang = ${lamaMute(AA_MUTE_LANJUT)}. Admin gak dicek. Bot harus admin.`));
+                    return;
+                }
+                if (['on', 'semua', 'off'].includes(aaCmd)) {
+                    if (aaCmd === 'off') delete antiAudio.grup[jidChat]; else antiAudio.grup[jidChat] = aaCmd;
+                    simpanAntiAudio();
+                    const botAdmin = aaCmd === 'off' ? true : await botAdminDi(sock, jidChat);
+                    await balas({
+                        on: '💣 Anti ranjau *nyala*.\n> stiker bersuara yang kencang frekuensi tinggi atau udah ditandai admin bakal dihapus, pengirimnya di-mute.',
+                        semua: '💣 Anti ranjau mode *semua*: semua stiker bersuara dihapus, pengirimnya di-mute.',
+                        off: '💣 Anti ranjau *mati*.',
+                    }[aaCmd] + (botAdmin === false ? '\n⚠️ Aku belum admin di grup ini, jadi stikernya belum bisa kehapus. Jadiin aku admin dulu ya.' : ''));
+                    return;
+                }
+                if (['tandai', 'lepas', 'cek'].includes(aaCmd)) {
+                    // Salinan pesan asli (ada kunci medianya) dari cache; quote cuma cadangan.
+                    const asli = ci?.stanzaId ? rawMsgCache.get(ci.stanzaId) : null;
+                    const as = audioStikerDari(asli?.message) || audioStikerDari(ci?.quotedMessage);
+                    if (!as) { await balas('📎 Reply stiker bersuaranya, terus ketik `.antiranjau ' + aaCmd + '`'); return; }
+                    const sidik = sidikAudioStiker(as);
+                    if (aaCmd === 'cek') {
+                        const f = tmp('ogg');
+                        try {
+                            if (!as.audio.mediaKey) throw new Error('stiker ini gak kesimpen di bot, kirim ulang terus reply lagi');
+                            fs.writeFileSync(f, await downloadBuffer({ message: { audioMessage: as.audio }, key: asli?.key || msg.key }, as.audio, 'audio'));
+                            const u = await ukurAudioKencang(f);
+                            await balas(kartu('🔊 CEK SUARA STIKER', [
+                                `Total  ${u.mean} dB (puncak ${u.max} dB)`,
+                                `Frekuensi tinggi (>3 kHz)  ${u.hf} dB · ${u.rel.toFixed(1)} dB dari total`,
+                                `Hasil  ${u.kena ? '🚨 kencang frekuensi tinggi (bakal dihapus kalau .antiranjau on)' : '✅ normal'}`,
+                                `Ditandai admin  ${sidik && antiAudio.blok[sidik] ? 'ya' : 'gak'}`,
+                            ], `batas: >3 kHz ≥ ${AA_HF_MIN} dB dan ≥ ${AA_HF_REL_MIN} dB dari total`));
+                        } catch (e) { await balas(gagal(e, 'ngecek suara stiker')); }
+                        finally { clean(f); }
+                        return;
+                    }
+                    if (!sidik) { await balas('❌ Stiker ini gak ada sidik file-nya, jadi gak bisa ditandai.'); return; }
+                    if (aaCmd === 'lepas') {
+                        if (!antiAudio.blok[sidik]) { await balas('🤷 Stiker ini emang gak ditandai.'); return; }
+                        delete antiAudio.blok[sidik]; simpanAntiAudio();
+                        await balas('✅ Tanda stiker ini dicabut.');
+                        return;
+                    }
+                    antiAudio.blok[sidik] = { t: Date.now(), by: senderNum };
+                    simpanAntiAudio();
+                    // Stiker yang ditandai sekalian dihapus dari chat (kalau bot admin).
+                    let dihapus = false;
+                    if (await botAdminDi(sock, jidChat)) {
+                        await sock.sendMessage(jidChat, { delete: { remoteJid: jidChat, fromMe: false, id: ci.stanzaId, participant: ci.participant } })
+                            .then(() => { dihapus = true; }).catch(e => console.warn('[antiaudio] gagal hapus stiker yang ditandai:', e?.message));
+                    }
+                    await balas(`🚫 Stiker ini udah ditandai${dihapus ? ' & dihapus' : ''}. Siapa pun yang ngirim stiker yang sama bakal kena hapus + mute` +
+                        (mode === 'off' ? '\n> anti ranjau di grup ini lagi mati, nyalain pakai .antiranjau on' : ''));
+                    return;
+                }
+                await balas('🤷 Pilihannya: on, semua, off, tandai, lepas, cek. Ketik .antiranjau buat penjelasannya.');
+                return;
+            }
+
             // .antibug on/off — toggle anti-bug di grup (admin only). DM selalu nyala.
             if ((lower === '.antibug on' || lower === '.antibug off') && isGroup && (isOwner || isAdmin)) {
                 const gs = getGS(jidChat);
@@ -9407,9 +9624,10 @@ async function startBot() {
                         `🔗 Anti-link  ${gs.antiLink ? '🟢 nyala' : '⚪ mati'}`,
                         `🛡 Anti-spam  ${gs.antiSpam ? '🟢 nyala' : '⚪ mati'}`,
                         `🧯 Anti-bug  ${gs.antiBug !== false ? '🟢 nyala' : '⚪ mati'}`,
+                        `💣 Anti ranjau  ${{ on: '🟢 nyala', semua: '🔴 semua stiker bersuara' }[antiAudio.grup[jidChat]] || '⚪ mati'}`,
                         `⚠️ Batas peringatan  *${gs.maxWarn}x*`,
                         `🎨 .gen  ${gs.gen !== false ? '🟢 nyala' : '⚪ mati'}`,
-                    ], 'admin bisa ubah: .antilink on/off · .antispam on/off · .antibug on/off · .setwarn <n> · .gen on/off')
+                    ], 'admin bisa ubah: .antilink on/off · .antispam on/off · .antibug on/off · .antiranjau on/off · .setwarn <n> · .gen on/off')
                 );
                 return;
             }
