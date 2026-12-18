@@ -1,0 +1,55 @@
+[
+  { "tgl": "2026-12-18", "isi": [
+    "📝 .update: liat catatan update bot (yang lagi kamu baca ini)",
+    "🎵 .mp3 sekarang bisa dari video yang dikirim sebagai file: reply file-nya pakai .mp3",
+    "⏱ Catur pakai timer kayak chess.com: .chess @orang 1 / 3 / 5 / 10 (default 10 menit, .chess @orang santai = tanpa timer). Waktu habis = kalah",
+    "🤝 Catur bisa seri: tombol Seri di kartu atau .chess seri, lawan harus nerima (.chess seri tolak buat nolak)",
+    "♟ .chess bot juga bisa pakai timer, dan bantuan .chess sekarang ada animasinya",
+    "🏙 .menu ngirim kartu info dulu (status bot, runtime, cuaca, jam), baru menu geser",
+    "🖼 Gambar kartu Game di .menu diganti pakai tampilan game terbaru",
+    "🧟 Dead Floor dirombak: gedungnya ada ruangan beneran (lobi, kantor, dapur, dll), lampu & senter, kontrol gak bikin layar goyang, suara tembakan & zombie dari rekaman asli",
+    "♟ Catur lawan orang sekarang main langsung di kartu WA, papan dua pemain langsung kehubung + bisa ditonton di grup",
+    "🙈 .vv ngasih tau lebih jelas kenapa view-once gak bisa dibuka"
+  ]},
+  { "tgl": "2026-12-17", "isi": [
+    "🎮 Game di dalam chat (WA Android): .akanerun, .zombie (Dead Floor), .chess",
+    "♟ .chess bot buat lawan bot, .chess @orang buat ngajak main di grup",
+    "🎬 .tt langsung ngirim video tanpa pilih tombol, .tta buat ambil audionya aja",
+    "🎬 Video dari .yt selalu .mp4 H.264, jadi bisa langsung dibuka di CapCut"
+  ]},
+  { "tgl": "2026-12-15", "isi": [
+    "🛡 .antibug on/off: pesan bug WA dihapus & pengirimnya dikeluarin dari grup",
+    "🖤 .brat makin mirip cover aslinya: huruf ramping, rata kiri-kanan, sedikit buram; teks gak kepotong lagi"
+  ]},
+  { "tgl": "2026-12-13", "isi": [
+    "🖼 .s sekarang foto ditarik pas jadi kotak. Pilihan lain: .s crop (potong tengah), .s full (bentuk asli)",
+    "🤖 .agif: JARVIS bikin gambar, bisa pakai foto sebagai acuan"
+  ]},
+  { "tgl": "2026-12-11", "isi": [
+    "🎵 .play lebih cepet: foto lagu dikirim duluan, lagu yang udah pernah dicari langsung dikirim"
+  ]},
+  { "tgl": "2026-12-10", "isi": [
+    "🎨 .gen: bikin gambar dari teks, atau edit foto yang direply",
+    "🔇 .mute @user [durasi]: semua chat orangnya langsung dihapus bot (admin)",
+    "📜 .histori: siapa yang ganti nama/foto/deskripsi/setelan grup",
+    "🤖 .agi: ngobrol sama JARVIS",
+    "🎵 .play / .playfull milih lagu yang judulnya paling cocok, bukan cuma yang views-nya paling gede"
+  ]},
+  { "tgl": "2026-12-09", "isi": [
+    "✨ Tampilan baru AkaneBot: kartu info, ikon per jenis pesan, bahasanya lebih santai",
+    "😂 .smeme: foto/sticker jadi sticker meme (emoji juga bisa)",
+    "🖤 .brat gaya baru: teks gede rata kiri-kanan"
+  ]},
+  { "tgl": "2026-12-08", "isi": [
+    "🎵 .tta / video ke MP3 gak gagal lagi di video TikTok tertentu"
+  ]},
+  { "tgl": "2026-12-07", "isi": [
+    "🔊 .sv: sticker bersuara asli WhatsApp (sampai 30 detik), animasi & suara sinkron, pilih bentuknya pakai tombol",
+    "🔲 .svkotak: sticker bersuara bentuk kotak penuh",
+    "🧽 .rb (hapus background) pakai layanan gratis",
+    "📋 Menu tombol pakai banner gambar"
+  ]},
+  { "tgl": "2026-12-03", "isi": [
+    "🚀 AkaneBot versi baru: menu baru, fitur dirapihin, bot lebih ringan"
+  ]}
+]

@@ -5436,7 +5436,7 @@ const MENU_SECTIONS = [
         ['.ss <link>',       'Screenshot website'],
     ]},
     { key: 'vid', alias: ['video'], icon: '✂️', title: 'Edit Video', blurb: 'MP3, GIF, volume, filter', items: [
-        ['.mp3',             'Ambil suaranya jadi MP3'],
+        ['.mp3',             'Ambil suara video jadi MP3 (video biasa atau file video)'],
         ['.gif',             'Video jadi GIF'],
         ['.togif',           'Video jadi GIF (10 detik, ringan)'],
         ['.4k',              'Naikin resolusi ke 1080p'],
@@ -5495,6 +5495,7 @@ const MENU_SECTIONS = [
         ['.vv',              'Buka foto/video sekali lihat'],
         ['.ul',              'Upload file, dapet link download'],
         ['.tourl',           'Upload foto/video, dapet link'],
+        ['.update',          'Catatan update / fitur baru bot (.update semua)'],
         ['.ping',            'Cek bot nyaut secepet apa'],
         ['.st',              'Status server (RAM, CPU, disk)'],
         ['.rt',              'Udah berapa lama bot nyala'],
@@ -6532,7 +6533,7 @@ async function startBot() {
 
             // ==================== UPLOAD CENTER ====================
             // Auto-upload semua dokumen yang dikirim ke bot
-            if (isDocument) {
+            if (isDocument && capLow !== '.mp3') {          // file video + caption .mp3 = ambil audionya, bukan upload
                 const captionTrigger = capLow === '.ul' || capLow === '.upload';
                 // Di chat privat: auto. Di grup: butuh caption .ul
                 if (!isGroup || captionTrigger) {
@@ -6660,6 +6661,34 @@ async function startBot() {
             if (lower === '.rt') {
                 const u = process.uptime();
                 await balas(`⏱ Aku udah melek *${Math.floor(u/3600)} jam ${Math.floor((u%3600)/60)} menit ${Math.floor(u%60)} detik* nonstop`);
+                return;
+            }
+
+            // .update — catatan update bot (assets/changelog.json, dibaca tiap dipanggil:
+            // nambah catatan cukup ganti file-nya, gak perlu restart). .update semua = semuanya.
+            if (lower === '.update' || lower === '.changelog' || /^\.(update|changelog) semua$/.test(lower)) {
+                let log;
+                try {
+                    log = JSON.parse(fs.readFileSync(path.join(__dirname, 'assets', 'changelog.json'), 'utf8'));
+                    if (!Array.isArray(log) || !log.length) throw new Error('isinya kosong');
+                } catch (e) {
+                    console.warn('[update] changelog gak kebaca:', e.message);
+                    await balas('❌ Catatan update-nya gak kebaca (assets/changelog.json). Download ulang file-nya.');
+                    return;
+                }
+                const semua = lower.endsWith(' semua');
+                const BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+                const tglId = (t) => { const [y, m, d] = String(t).split('-').map(Number); return m ? `${d} ${BULAN[m - 1]} ${y}` : String(t); };
+                const tampil = semua ? log : log.slice(0, 3);
+                const baris = [];
+                tampil.forEach((u, i) => {
+                    if (i) baris.push('');
+                    baris.push(`📅 *${tglId(u.tgl)}*`);
+                    for (const x of u.isi || []) baris.push(`• ${x}`);
+                });
+                const sisa = log.length - tampil.length;
+                await balas(kartu(`📝 UPDATE ${BOT_NAME}`, baris,
+                    sisa > 0 ? `masih ada ${sisa} catatan lama lagi · ketik .update semua` : 'detail cara pakai tiap fitur ada di .menu'));
                 return;
             }
 
@@ -7419,11 +7448,26 @@ async function startBot() {
             const hasVideo = isVideo || isQVideo || isGif || isQGif;
             const needsVid = ['.mp3','.4k','.gif','.fps'].some(c => lower === c) ||
                              lower.startsWith('.vol ') || lower.startsWith('.bw ');
+            // .mp3 juga bisa dari video yang dikirim sebagai *file* (dokumen): dikirim pakai
+            // caption .mp3, atau file-nya direply .mp3.
+            const fileVideo = lower === '.mp3' && !hasVideo ? (() => {
+                const qDoc = quoted?.documentMessage || quoted?.documentWithCaptionMessage?.message?.documentMessage;
+                if (/^video\//.test(mc.documentMessage?.mimetype || '')) return { message: mc, doc: mc.documentMessage };
+                if (/^video\//.test(qDoc?.mimetype || '')) return { message: quoted.documentMessage ? quoted : quoted.documentWithCaptionMessage.message, doc: qDoc };
+                return null;
+            })() : null;
+            const MP3_FILE_MAKS = 100 * 1024 * 1024;
 
-            if (needsVid && !hasVideo) { await balas('📎 Kirim atau reply videonya dulu, terus ketik perintahnya.'); return; }
+            if (needsVid && !hasVideo && !fileVideo) { await balas('📎 Kirim atau reply videonya dulu, terus ketik perintahnya.'); return; }
 
             if (lower === '.mp3') {
-                const vbuf = await getVideoBuffer();
+                if (fileVideo && Number(fileVideo.doc.fileLength || 0) > MP3_FILE_MAKS) {
+                    await balas(`❌ File videonya kegedean (${ukuranFile(Number(fileVideo.doc.fileLength))}). Maksimal ${ukuranFile(MP3_FILE_MAKS)}.`);
+                    return;
+                }
+                const vbuf = fileVideo
+                    ? await downloadBuffer({ message: fileVideo.message, key: msg.key }, fileVideo.doc, 'document')
+                    : await getVideoBuffer();
                 if (vbuf) {
                     const probe = tmp('mp4'); fs.writeFileSync(probe, vbuf);
                     const adaSuara = await hasAudioStream(probe).catch(() => true);
