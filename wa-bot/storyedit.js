@@ -159,10 +159,14 @@ const URUT_MUNCUL5 = [4, 2, 3, 0, 1]; // index KARTU → urutan muncul (tengah d
  * @param {string} p.out        path mp4 hasil
  * @param {string} p.kerja      folder kerja sementara (dihapus pemanggil)
  * @param {Function} p.ukur     ukurTeks(list, font, size) dari bot.js
+ * @param {string} p.yAlign     hasil dtYAlign() bot.js (':y_align=font' atau '') — WAJIB sama
+ *                              dengan yang dipakai ukur, karena offset y hasil ukur
+ *                              relatif ke mode itu
  * @returns {Promise<{durasi:number}>}
  */
 async function renderStoryEdit(p) {
     const { opsi, kerja, ukur } = p;
+    const ya = p.yAlign || '';
     const f = (nama) => path.join(kerja, nama);
     const tulis = (nama, isi) => { const fp = f(nama); fs.writeFileSync(fp, String(isi)); return fp; };
     // Path di sini cuma folder kerja (mkdtemp di folder bot) & font repo — gak ada
@@ -238,7 +242,7 @@ async function renderStoryEdit(p) {
     const posJudul = mJudul.map((m) => { const r = { x: Math.round((W - m.w) / 2 - m.x), y: Math.round(y - m.y), w: m.w, h: m.h }; y += m.h + gapBaris; return r; });
     const judulBawah = y - gapBaris;
     const xJudulKiri = Math.min(...posJudul.map((r, i) => r.x + mJudul[i].x));
-    const ySub = judulBawah + 16;
+    const ySub = judulBawah + 22;
     const subBawah = mSub ? ySub + mSub.h : judulBawah;
     const CARI = { w: 420, h: 60 };
     CARI.x = Math.round((W - CARI.w) / 2); CARI.y = Math.round(subBawah + 30);
@@ -278,7 +282,7 @@ async function renderStoryEdit(p) {
             const tx = x + (isPil ? padPil : 0) - m.x;
             // tengah tinta di LH/2
             const ty = LH / 2 - m.h / 2 - m.y;
-            dt.push(`drawtext=${font(F_SERIF)}${teks(tf)}:fontsize=${tagSize}:fontcolor=white@0.92:x=${n(tx)}:y=${n(ty)}`);
+            dt.push(`drawtext=${font(F_SERIF)}${teks(tf)}:fontsize=${tagSize}:fontcolor=white@0.92:x=${n(tx)}:y=${n(ty)}${ya}`);
             if (isPil) {
                 const pw = lebar[i], ph = 44;
                 pil = { x: x, y: (LH - ph) / 2, w: pw, h: ph };
@@ -299,14 +303,14 @@ async function renderStoryEdit(p) {
         const dt = [];
         posJudul.forEach((r, i) => {
             const tf = tulis(`judul${i}.txt`, judulBaris[i]);
-            dt.push(`drawtext=${font(F_JUDUL)}${teks(tf)}:fontsize=${sizeJudul}:fontcolor=white:x=${r.x}:y=${r.y}:shadowcolor=black@0.35:shadowx=0:shadowy=4`);
+            dt.push(`drawtext=${font(F_JUDUL)}${teks(tf)}:fontsize=${sizeJudul}:fontcolor=white:x=${r.x}:y=${r.y}${ya}:shadowcolor=black@0.35:shadowx=0:shadowy=4`);
         });
         if (mAtas) {
             const tf = tulis('atas.txt', opsi.atas);
             // "The" nempel di kiri atas judul, sedikit numpuk ke huruf pertama.
             const ax = Math.max(44, xJudulKiri - 30) - mAtas.x;
             const ay = yJudulTop - mAtas.h * 1.04 - mAtas.y;
-            dt.push(`drawtext=${font(F_SKRIP)}${teks(tf)}:fontsize=${atasSize}:fontcolor=white:x=${n(ax)}:y=${n(ay)}:shadowcolor=black@0.55:shadowx=0:shadowy=3`);
+            dt.push(`drawtext=${font(F_SKRIP)}${teks(tf)}:fontsize=${atasSize}:fontcolor=white:x=${n(ax)}:y=${n(ay)}${ya}:shadowcolor=black@0.55:shadowx=0:shadowy=3`);
         }
         job.push(ff(['-f', 'lavfi', '-i', `color=c=black@0:s=${W}x${JUDUL_H}:d=0.04`, '-vf', ['format=rgba,colorchannelmixer=aa=0', ...dt].join(','), '-frames:v', '1', fJudul]));
     }
@@ -316,7 +320,7 @@ async function renderStoryEdit(p) {
         const tf = tulis('sub.txt', subTeks);
         const SH = Math.ceil(mSub.h + 20);
         job.push(ff(['-f', 'lavfi', '-i', `color=c=black@0:s=${W}x${SH}:d=0.04`, '-vf',
-            `format=rgba,colorchannelmixer=aa=0,drawtext=${font(F_SERIF)}${teks(tf)}:fontsize=${subSize}:fontcolor=white@0.95:shadowcolor=black@0.5:shadowx=0:shadowy=2:x=${n(xJudulKiri + 4 - mSub.x)}:y=${n(10 - mSub.y)}`,
+            `format=rgba,colorchannelmixer=aa=0,drawtext=${font(F_SERIF)}${teks(tf)}:fontsize=${subSize}:fontcolor=white@0.95:shadowcolor=black@0.5:shadowx=0:shadowy=2:x=${n(xJudulKiri + 4 - mSub.x)}:y=${n(10 - mSub.y)}${ya}`,
             '-frames:v', '1', fSub]));
     }
     // e) kolom cari (pil + ikon kaca pembesar); teksnya diketik di tahap 2
@@ -369,7 +373,10 @@ async function renderStoryEdit(p) {
         // Baris 1: judul lagu (kalau pakai lagu) atau nama pembuat; baris 2 keterangannya.
         const T1 = opsi.audio || opsi.by || 'suara asli';
         const T2 = opsi.audio ? (opsi.by ? `by ${opsi.by}` : '') : (opsi.by ? 'suara asli' : '');
-        const t1 = tulis('pl1.txt', bersih(T1, 30)), t2 = tulis('pl2.txt', T2);
+        // Muat ±26 huruf sebelum ikon; lebih dari itu dipotong di batas kata + "…".
+        const pendek = (t, max = 26) => t.length <= max ? t
+            : (t.slice(0, max).lastIndexOf(' ') > 10 ? t.slice(0, t.slice(0, max).lastIndexOf(' ')) : t.slice(0, max - 1)).trim() + '…';
+        const t1 = tulis('pl1.txt', pendek(T1)), t2 = tulis('pl2.txt', pendek(T2));
         const th = 60, tx = 18, ty = (h - th) / 2;
         const sdThumb = sdKotak(0, 0, th, th, 12);
         // ikon next: segitiga (x 0..18, tinggi 22) + batang 4px

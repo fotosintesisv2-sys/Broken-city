@@ -6837,7 +6837,7 @@ async function startBot() {
                         }
                         if (!laguPath) opsi.audio = '';   // lagu gagal → bar musik balik ke "suara asli"
                         const hasil = await StoryEdit.renderStoryEdit({
-                            opsi, kerja, out, ukur: ukurTeks,
+                            opsi, kerja, out, ukur: ukurTeks, yAlign: await dtYAlign(),
                             gambar: fotoPath, video: videoPath,
                             audio: laguPath ? { path: laguPath, mulai: opsi.mulai } : null,
                         });
