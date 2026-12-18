@@ -5681,6 +5681,63 @@ async function rstikPesan(sock, nama) {
     return sm;
 }
 
+// Gambar kecil (frame pertama) tiap stiker buat .reactlibrary. ffmpeg gak bisa
+// baca webp animasi, jadi cadangannya ImageMagick (sama kayak .toimg).
+async function rstikThumb(nama) {
+    const png = path.join(RSTIK_DIR, `${nama}.png`);
+    if (fs.existsSync(png)) return png;
+    const webp = path.join(RSTIK_DIR, `${nama}.webp`);
+    try { await execFileAsync('ffmpeg', ['-v', 'error', '-y', '-i', webp, '-frames:v', '1', png]); }
+    catch { clean(png); await magickRun(`"${webp}[0]" "${png}"`); }
+    if (!fs.existsSync(png)) throw new Error('gambar stikernya gak bisa diambil');
+    return png;
+}
+function rstikBuang(nama) {
+    for (const ext of ['webp', 'png']) { try { fs.unlinkSync(path.join(RSTIK_DIR, `${nama}.${ext}`)); } catch { /* gak ada */ } }
+    _rstikUpload.delete(nama);
+}
+
+// Galeri semua stiker reaksi (grid + nama), di-cache sampai daftarnya berubah.
+let _rstikGaleriKunci = '';
+async function rstikGaleri() {
+    const nama = Object.keys(rstik).sort();
+    const kunci = nama.map(n => `${n}:${rstik[n].t}`).join('|');
+    const out = path.join(RSTIK_DIR, '_galeri.png');
+    if (kunci === _rstikGaleriKunci && fs.existsSync(out)) return { out, gagal: [] };
+    const isi = [], gagal = [];
+    for (const n of nama) {
+        try { isi.push([n, await rstikThumb(n)]); }
+        catch (e) { gagal.push(n); console.warn(`[rstik] thumbnail ${n} gagal:`, e?.message); }
+    }
+    if (!isi.length) throw new Error('gambar stikernya gak bisa diambil');
+    const KOL = Math.min(5, isi.length), SEL = 200, TINGGI = 236, PAD = 24, ATAS = 96, GBR = 168;
+    const W = Math.max(PAD * 2 + KOL * SEL, 560), H = ATAS + Math.ceil(isi.length / KOL) * TINGGI + PAD;
+    const ya = await dtYAlign();   // biar posisi tulisan gak naik-turun ngikutin bentuk hurufnya
+    const fJudul = path.join(__dirname, 'assets', 'fonts', 'Anton-Regular.ttf');
+    const fNama  = path.join(__dirname, 'assets', 'fonts', 'Arimo.ttf');
+    const args = ['-v', 'error', '-y', '-f', 'lavfi', '-i', `color=c=0x111827:s=${W}x${H}:d=1`];
+    for (const [, png] of isi) args.push('-i', png);
+    const f = [`[0]drawtext=fontfile='${fJudul}':text='REACT LIBRARY':fontsize=44:fontcolor=white:x=${PAD}:y=26${ya},` +
+               `drawtext=fontfile='${fNama}':text='${isi.length}/${RSTIK_MAKS}':fontsize=26:fontcolor=0x9ca3af:x=w-tw-${PAD}:y=40${ya}`];
+    isi.forEach(([n], i) => {
+        const x = PAD + (i % KOL) * SEL, y = ATAS + Math.floor(i / KOL) * TINGGI;
+        f[0] += `,drawbox=x=${x + 6}:y=${y}:w=${SEL - 12}:h=${TINGGI - 12}:color=0x1f2937:t=fill` +
+                // Nama panjang (maks 20 huruf) dikecilin biar muat di kotaknya.
+                `,drawtext=fontfile='${fNama}':text='${n}':fontsize=${Math.min(22, Math.floor(170 / (n.length * 0.56)))}` +
+                `:fontcolor=white:x=${x}+(${SEL}-tw)/2:y=${y + GBR + 22}${ya}`;
+    });
+    f[0] += '[b0]';
+    isi.forEach((_, i) => {
+        const x = PAD + (i % KOL) * SEL, y = ATAS + Math.floor(i / KOL) * TINGGI;
+        f.push(`[${i + 1}]scale=${GBR}:${GBR}:force_original_aspect_ratio=decrease,format=rgba[t${i}]`);
+        f.push(`[b${i}][t${i}]overlay=x=${x}+(${SEL}-w)/2:y=${y + 12}+(${GBR}-h)/2[b${i + 1}]`);
+    });
+    args.push('-filter_complex', f.join(';'), '-map', `[b${isi.length}]`, '-frames:v', '1', out);
+    await execFileAsync('ffmpeg', args, { maxBuffer: 1e7 });
+    _rstikGaleriKunci = kunci;
+    return { out, gagal };
+}
+
 // ============================================================
 //  STORY EDIT (.storyedit) — antrian render
 // ============================================================
@@ -5761,6 +5818,7 @@ const MENU_SECTIONS = [
         ['.stickerly <kata>','Cari sticker online'],
         ['.addrstik <nama>', 'Simpen sticker buat reaksi (reply sticker-nya)'],
         ['.react <nama> [n]','Tempel sticker jadi reaksi di pesan (reply pesannya, maks 20)'],
+        ['.reactlibrary',    'Liat semua sticker reaksi yang kesimpen'],
     ]},
     { key: 'img', alias: ['gambar', 'image'], icon: '🎨', title: 'Edit Foto', blurb: 'hapus bg, HD, meme, filter', items: [
         ['.rb',              'Hapus background'],
@@ -7164,7 +7222,7 @@ async function startBot() {
             // sebagai 1 pesan induk (albumMessage) + tiap foto/video sebagai pesan
             // anak yang nempel lewat messageAssociation.
             // ── REAKSI STIKER: .addrstik <nama> · .react <nama> [jumlah] · .delrstik <nama> ──
-            const rsCmd = lower.match(/^\.(addrstik|delrstik|react)(?:\s+(.*))?$/);
+            const rsCmd = lower.match(/^\.(addrstik|delrstik|react|reactlibrary|reactlibray|reactlib)(?:\s+(.*))?$/);
             if (rsCmd) {
                 const perintah = rsCmd[1];
                 const args = (rsCmd[2] || '').trim().split(/\s+/).filter(Boolean);
@@ -7189,9 +7247,9 @@ async function startBot() {
                     } catch (e) { await balas(gagal(e, 'ambil stiker')); return; }
                     if (!buf?.length) { await balas('❌ Stikernya gak bisa diambil. Coba kirim ulang stikernya.'); return; }
                     fs.mkdirSync(RSTIK_DIR, { recursive: true });
+                    rstikBuang(nama);
                     fs.writeFileSync(path.join(RSTIK_DIR, `${nama}.webp`), buf);
                     rstik[nama] = { by: senderNum, t: Date.now(), animasi: buf.includes('ANIM') };
-                    _rstikUpload.delete(nama);
                     simpanRstik();
                     await balas(`✅ Stiker *${nama}* disimpen (${Object.keys(rstik).length}/${RSTIK_MAKS})\n> Pakai: reply pesan → .react ${nama} [jumlah 1-${RSTIK_REAKSI_MAKS}]`);
                     return;
@@ -7200,11 +7258,26 @@ async function startBot() {
                 if (perintah === 'delrstik') {
                     if (!nama || !rstik[nama]) { await balas(`🗂 Stiker reaksi: ${daftarTeks}\n> hapus: .delrstik <nama>`); return; }
                     if (rstik[nama].by !== senderNum && !isOwner && !isAdmin) { await balas('🙅 Cuma yang nyimpen, admin, atau owner yang bisa hapus'); return; }
-                    try { fs.unlinkSync(path.join(RSTIK_DIR, `${nama}.webp`)); } catch { /* udah gak ada */ }
+                    rstikBuang(nama);
                     delete rstik[nama];
-                    _rstikUpload.delete(nama);
                     simpanRstik();
                     await balas(`🗑 Stiker *${nama}* dihapus`);
+                    return;
+                }
+
+                if (perintah.startsWith('reactlib')) {
+                    if (!daftar.length) { await balas('🗂 Belum ada stiker reaksi.\n> simpen dulu: reply stiker → .addrstik <nama>'); return; }
+                    try {
+                        const { out, gagal: gagalThumb } = await rstikGaleri();
+                        const s = await sock.sendMessage(jidChat, { image: fs.readFileSync(out), caption:
+                            `😁 *React Library* (${daftar.length}/${RSTIK_MAKS})\n${daftarTeks}` +
+                            (gagalThumb.length ? `\n⚠️ gambar gak kebaca: ${gagalThumb.join(', ')}` : '') +
+                            '\n> reply pesan → .react <nama> [jumlah]' }, { quoted: msg });
+                        logBot(s);
+                    } catch (e) {
+                        console.warn('[rstik] galeri gagal:', e?.message);
+                        await balas(`🗂 Stiker reaksi (${daftar.length}/${RSTIK_MAKS}): ${daftarTeks}\n${gagal(e, 'bikin gambar galeri')}`);
+                    }
                     return;
                 }
 
@@ -7214,6 +7287,7 @@ async function startBot() {
                         '`.addrstik <nama>`  (reply stiker) simpen stiker',
                         `\`.react <nama> [jumlah]\`  (reply pesan) tempel stiker jadi reaksi, maks ${RSTIK_REAKSI_MAKS}`,
                         '`.delrstik <nama>`  hapus stiker',
+                        '`.reactlibrary`  liat semua stiker reaksi',
                         '',
                         `🗂 Tersimpan (${daftar.length}/${RSTIK_MAKS}): ${daftarTeks}`,
                     ], 'reaksinya cuma kelihatan di WA yang udah punya fitur reaksi stiker'));
