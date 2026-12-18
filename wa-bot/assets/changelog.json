@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "😁 .addrstik <nama> (reply sticker) + .react <nama> [jumlah] (reply pesan): sticker jadi reaksi di pesan, maks 20. Cuma kelihatan di WA yang udah punya fitur reaksi sticker",
     "💣 .antiranjau: mute kalau ngulang sekarang 1 menit (dulu 10 menit)",
     "💣 .antiranjau: kirim stiker bersuara ke chat pribadi bot terus .b = lepas blokir (.s = blokir). Stiker yang belum dinilai & dikirim lagi bikin admin diingetin",
     "💣 .antiranjau: admin & owner sekarang ikut dicek juga (perintah owner tetap jalan pas di-mute)",

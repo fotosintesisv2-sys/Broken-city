@@ -5643,7 +5643,43 @@ const CD = {
     agi:          5,
     agif:        60,  // .agif — tiap gambar ±1 menit GPU laptop
     storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
+    react:       10,  // .react — sampai 20 pesan stiker sekali jalan
 };
+
+// ============================================================
+//  REAKSI STIKER (.addrstik / .react / .delrstik)
+// ============================================================
+// Fitur WA baru: stiker ditempel ke pesan sebagai reaksi (maks 20 per pesan).
+// Formatnya stickerMessage biasa + messageContextInfo.messageAssociation
+// { associationType: 11 (STICKER_ANNOTATION), parentMessageKey: pesan yang
+// direaksi }, satu pesan per stiker. Sumber: @synacwave/baileys 0.4.4
+// (sendStickerReaction); cocok sama enum di skema WA. WA yang belum punya
+// fiturnya bisa nampilin beda (belum dicek).
+// Stikernya disimpen sebagai file webp, di-upload ulang ke WA tiap 24 jam.
+const RSTIK_DIR         = path.join(__dirname, 'data', 'rstik');
+const RSTIK_FILE        = path.join(RSTIK_DIR, 'daftar.json');
+const RSTIK_MAKS        = 50;
+const RSTIK_REAKSI_MAKS = 20;
+const RSTIK_UPLOAD_MS   = 24 * 3600 * 1000;
+let rstik = {};   // nama → { by, t, animasi }
+try { rstik = JSON.parse(fs.readFileSync(RSTIK_FILE, 'utf8')) || {}; } catch { /* belum ada */ }
+function simpanRstik() {
+    try {
+        fs.mkdirSync(RSTIK_DIR, { recursive: true });
+        fs.writeFileSync(RSTIK_FILE, JSON.stringify(rstik));
+    } catch (e) { console.warn('[rstik] gagal simpan:', e.message); }
+}
+const _rstikUpload = new Map();   // nama → { sm: stickerMessage hasil upload, t }
+async function rstikPesan(sock, nama) {
+    const c = _rstikUpload.get(nama);
+    if (c && Date.now() - c.t < RSTIK_UPLOAD_MS) return c.sm;
+    const buf = fs.readFileSync(path.join(RSTIK_DIR, `${nama}.webp`));
+    const { stickerMessage } = await prepareWAMessageMedia({ sticker: buf },
+        { upload: sock.waUploadToServer, mediaUploadTimeoutMs: 60000 });
+    const sm = { ...stickerMessage, isAnimated: !!rstik[nama]?.animasi };
+    _rstikUpload.set(nama, { sm, t: Date.now() });
+    return sm;
+}
 
 // ============================================================
 //  STORY EDIT (.storyedit) — antrian render
@@ -5723,6 +5759,8 @@ const MENU_SECTIONS = [
         ['.brat <teks>',     'Sticker teks gaya "brat"'],
         ['.smeme <atas>|<bawah>', 'Sticker meme dari foto/sticker (emoji bisa)'],
         ['.stickerly <kata>','Cari sticker online'],
+        ['.addrstik <nama>', 'Simpen sticker buat reaksi (reply sticker-nya)'],
+        ['.react <nama> [n]','Tempel sticker jadi reaksi di pesan (reply pesannya, maks 20)'],
     ]},
     { key: 'img', alias: ['gambar', 'image'], icon: '🎨', title: 'Edit Foto', blurb: 'hapus bg, HD, meme, filter', items: [
         ['.rb',              'Hapus background'],
@@ -7125,6 +7163,94 @@ async function startBot() {
             // rawChildIndex (dicatat rawMsgPut tiap pesan masuk) — WA ngirim album
             // sebagai 1 pesan induk (albumMessage) + tiap foto/video sebagai pesan
             // anak yang nempel lewat messageAssociation.
+            // ── REAKSI STIKER: .addrstik <nama> · .react <nama> [jumlah] · .delrstik <nama> ──
+            const rsCmd = lower.match(/^\.(addrstik|delrstik|react)(?:\s+(.*))?$/);
+            if (rsCmd) {
+                const perintah = rsCmd[1];
+                const args = (rsCmd[2] || '').trim().split(/\s+/).filter(Boolean);
+                const nama = (args[0] || '').toLowerCase();
+                const ci = mc.extendedTextMessage?.contextInfo;
+                const daftar = Object.keys(rstik).sort();
+                const daftarTeks = daftar.length ? daftar.join(', ') : '(belum ada)';
+
+                if (perintah === 'addrstik') {
+                    if (!nama || !ci?.stanzaId) { await balas('📎 Reply stikernya, terus ketik `.addrstik <nama>`\n> contoh: .addrstik kucing'); return; }
+                    if (args.length > 1 || !/^[a-z0-9_-]{1,20}$/.test(nama)) { await balas('❌ Nama cuma 1 kata: huruf, angka, - dan _ (maks 20 huruf)'); return; }
+                    const ada = rstik[nama];
+                    if (ada && ada.by !== senderNum && !isOwner) { await balas(`❌ Nama *${nama}* udah dipakai orang lain. Pilih nama lain.`); return; }
+                    if (!ada && daftar.length >= RSTIK_MAKS) { await balas(`❌ Udah penuh (${RSTIK_MAKS}/${RSTIK_MAKS}). Hapus dulu pakai \`.delrstik <nama>\``); return; }
+                    // Stiker biasa, atau gambar dari stiker bersuara (suaranya gak ikut).
+                    const ambilSt = (m) => { const c = normalizeMessageContent(m) || {}; return c.stickerMessage || c.audioStickerMessage?.message?.stickerMessage || null; };
+                    const sm = ambilSt(rawMsgCache.get(ci.stanzaId)?.message) || ambilSt(ci.quotedMessage);
+                    if (!sm) { await balas('📎 Yang di-reply harus stiker'); return; }
+                    let buf;
+                    try {
+                        buf = await downloadBuffer({ message: { stickerMessage: sm }, key: { remoteJid: jidChat, id: ci.stanzaId, participant: ci.participant } }, sm, 'sticker');
+                    } catch (e) { await balas(gagal(e, 'ambil stiker')); return; }
+                    if (!buf?.length) { await balas('❌ Stikernya gak bisa diambil. Coba kirim ulang stikernya.'); return; }
+                    fs.mkdirSync(RSTIK_DIR, { recursive: true });
+                    fs.writeFileSync(path.join(RSTIK_DIR, `${nama}.webp`), buf);
+                    rstik[nama] = { by: senderNum, t: Date.now(), animasi: buf.includes('ANIM') };
+                    _rstikUpload.delete(nama);
+                    simpanRstik();
+                    await balas(`✅ Stiker *${nama}* disimpen (${Object.keys(rstik).length}/${RSTIK_MAKS})\n> Pakai: reply pesan → .react ${nama} [jumlah 1-${RSTIK_REAKSI_MAKS}]`);
+                    return;
+                }
+
+                if (perintah === 'delrstik') {
+                    if (!nama || !rstik[nama]) { await balas(`🗂 Stiker reaksi: ${daftarTeks}\n> hapus: .delrstik <nama>`); return; }
+                    if (rstik[nama].by !== senderNum && !isOwner && !isAdmin) { await balas('🙅 Cuma yang nyimpen, admin, atau owner yang bisa hapus'); return; }
+                    try { fs.unlinkSync(path.join(RSTIK_DIR, `${nama}.webp`)); } catch { /* udah gak ada */ }
+                    delete rstik[nama];
+                    _rstikUpload.delete(nama);
+                    simpanRstik();
+                    await balas(`🗑 Stiker *${nama}* dihapus`);
+                    return;
+                }
+
+                // .react
+                if (!nama || !rstik[nama]) {
+                    await balas(kartu('😁 REAKSI STIKER', [
+                        '`.addrstik <nama>`  (reply stiker) simpen stiker',
+                        `\`.react <nama> [jumlah]\`  (reply pesan) tempel stiker jadi reaksi, maks ${RSTIK_REAKSI_MAKS}`,
+                        '`.delrstik <nama>`  hapus stiker',
+                        '',
+                        `🗂 Tersimpan (${daftar.length}/${RSTIK_MAKS}): ${daftarTeks}`,
+                    ], 'reaksinya cuma kelihatan di WA yang udah punya fitur reaksi stiker'));
+                    return;
+                }
+                if (!ci?.stanzaId) { await balas(`📎 Reply pesan yang mau dikasih reaksi, terus ketik \`.react ${nama} [jumlah]\``); return; }
+                let jumlah = args[1] ? parseInt(args[1], 10) : 1;
+                if (!Number.isFinite(jumlah) || jumlah < 1) jumlah = 1;
+                jumlah = Math.min(jumlah, RSTIK_REAKSI_MAKS);
+                const cdR = cooldown(senderNum, 'react', CD.react);
+                if (cdR) { await balas(tunggu(cdR)); return; }
+                // Kunci pesan yang direaksi. fromMe = pesan itu dikirim akun bot sendiri.
+                const selfIds = [sock.user?.id, sock.user?.lid, CFG.BOT_NUMBER, CFG.BOT_LID].filter(Boolean).map(normNum);
+                const dariBot = !!ci.participant && selfIds.includes(normNum(ci.participant));
+                const kunciInduk = { remoteJid: jidChat, fromMe: dariBot, id: ci.stanzaId,
+                    ...(isGroup && ci.participant && !dariBot ? { participant: ci.participant } : {}) };
+                try {
+                    const sm = await rstikPesan(sock, nama);
+                    for (let i = 0; i < jumlah; i++) {
+                        await sock.relayMessage(jidChat, {
+                            stickerMessage: { ...sm },
+                            messageContextInfo: { messageAssociation: {
+                                associationType: proto.MessageAssociation.AssociationType.STICKER_ANNOTATION,
+                                parentMessageKey: kunciInduk,
+                            } },
+                        }, {});
+                        if (i + 1 < jumlah) await sleep(300);
+                    }
+                    console.log(`[rstik] ${fmtJidNum(rawSenderJid)} .react ${nama} x${jumlah} → ${ci.stanzaId}`);
+                    await sock.sendMessage(jidChat, { react: { text: '✅', key: msg.key } }).catch(() => {});
+                } catch (e) {
+                    console.warn('[rstik] gagal kirim reaksi stiker:', e?.message);
+                    await balas(gagal(e, 'kirim reaksi stiker'));
+                }
+                return;
+            }
+
             if (/^\.storyedit(\s|$)/.test(lower)) {
                 const parsed = StoryEdit.parseStoryEdit(text);
                 if (!parsed.ok) { await balas(parsed.err === 'judul' ? STORY_BANTUAN : `❌ ${parsed.err}`); return; }
