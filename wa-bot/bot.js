@@ -8124,7 +8124,7 @@ async function startBot() {
                     return;
                 }
 
-                await balas(kartu('♟ CATUR', [
+                const teksCatur = kartu('♟ CATUR', [
                     '`.chess bot`  lawan bot, main di chat ini',
                     '`.chess @orang`  ajak orang (di grup)',
                     '`.chess terima` / `.chess tolak`  jawab ajakan',
@@ -8133,7 +8133,17 @@ async function startBot() {
                 ], (hubNyala()
                     ? 'lawan orang: tiap pemain dapet kartu papan di chat pribadi, papannya langsung kehubung'
                     : 'lawan orang: tiap pemain dapet link halaman catur di chat pribadi, papannya langsung kehubung')
-                    + '\nkartu game cuma kebuka di WhatsApp Android'));
+                    + '\nkartu game cuma kebuka di WhatsApp Android');
+                // Kirim bareng animasi catur (GIF WA: muter sendiri, tanpa suara).
+                // File gak ada / gagal kirim → teks doang kayak sebelumnya.
+                try {
+                    const vid = fs.readFileSync(path.join(__dirname, 'assets', 'media', 'catur.mp4'));
+                    const s = await sock.sendMessage(jidChat, { video: vid, gifPlayback: true, caption: teksCatur }, { quoted: msg });
+                    logBot(s);
+                } catch (e) {
+                    console.warn('[chess] animasi gagal, kirim teks:', e.message);
+                    await balas(teksCatur);
+                }
                 return;
             }
 
