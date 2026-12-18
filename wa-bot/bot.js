@@ -5066,27 +5066,6 @@ async function menuCardMedia(sock, file, fallbackColor) {
 /** Buang cache gambar — dipanggil kalau pengiriman gagal (URL media kadaluarsa). */
 function clearMenuMediaCache() { menuMediaCache.clear(); }
 
-// Gambar kartu yang ditanam langsung di pesan (bukan file media), jadi HP penerima
-// gak perlu download apa-apa. Dikecilin (lebar 320, JPEG) biar pesannya tetap ringan.
-// MENU_GAMBAR di .env: 'unduh' (gambar biasa, bawaan) | 'inline' (header jpegThumbnail)
-// | 'lokasi' (header lokasi + thumbnail). .tesmenu (owner) ngirim dua cara terakhir buat dites.
-const menuThumbCache = new Map(); // path -> Buffer
-async function menuCardThumb(file, fallbackColor) {
-    if (menuThumbCache.has(file)) return menuThumbCache.get(file);
-    let buffer;
-    try { buffer = fs.readFileSync(file); }
-    catch { buffer = await probeImage(fallbackColor); }
-    const inp = tmp('img'), out = tmp('jpg');
-    try {
-        fs.writeFileSync(inp, buffer);
-        await cmd(`ffmpeg -v error -i "${inp}" -vf "scale='min(320,iw)':-2" -q:v 7 -frames:v 1 "${out}" -y`);
-        const thumb = fs.readFileSync(out);
-        menuThumbCache.set(file, thumb);
-        return thumb;
-    } finally { clean(inp, out); }
-}
-const MENU_GAMBAR = ['unduh', 'inline', 'lokasi'].includes(env('MENU_GAMBAR')) ? env('MENU_GAMBAR') : 'unduh';
-
 // Tombol kartu: id "menu_<sub>" dibaca handler .menu, id ".ping" langsung
 // dieksekusi sebagai command (id tombol diperlakukan sama seperti teks).
 const MENU_CARDS = [
@@ -5137,22 +5116,14 @@ const MENU_CARDS = [
     },
 ];
 
-async function buildMenuCards(sock, mode = MENU_GAMBAR) {
+async function buildMenuCards(sock) {
     const cards = [];
     for (const c of MENU_CARDS) {
         const fileMenu = MENU_IMAGE_DIR + '/' + c.file;
         const gambar = !fs.existsSync(fileMenu) && c.cadangan && fs.existsSync(c.cadangan) ? c.cadangan : fileMenu;
-        let header;
-        if (mode === 'inline') {
-            header = { title: c.title, hasMediaAttachment: true, jpegThumbnail: await menuCardThumb(gambar, c.color) };
-        } else if (mode === 'lokasi') {
-            header = { title: c.title, hasMediaAttachment: true,
-                locationMessage: { degreesLatitude: 0, degreesLongitude: 0, name: c.title, jpegThumbnail: await menuCardThumb(gambar, c.color) } };
-        } else {
-            header = { title: c.title, hasMediaAttachment: true, imageMessage: await menuCardMedia(sock, gambar, c.color) };
-        }
+        const imageMessage = await menuCardMedia(sock, gambar, c.color);
         cards.push({
-            header,
+            header: { title: c.title, hasMediaAttachment: true, imageMessage },
             body: { text: c.body },
             footer: { text: c.footer },
             nativeFlowMessage: {
@@ -5170,11 +5141,11 @@ async function buildMenuCards(sock, mode = MENU_GAMBAR) {
  * Kirim menu carousel.
  * @throws kalau gagal — pemanggil harus menyiapkan fallback ke menu teks.
  */
-async function sendMenuCarousel(sock, jid, quoted, bodyText, mode) {
+async function sendMenuCarousel(sock, jid, quoted, bodyText) {
     const isPrivate = !jid.endsWith('@g.us');
 
     const send = async () => {
-        const cards = await buildMenuCards(sock, mode);
+        const cards = await buildMenuCards(sock);
         const inner = {
             messageContextInfo: { deviceListMetadataVersion: 2, deviceListMetadata: {} },
             interactiveMessage: {
@@ -6579,21 +6550,6 @@ async function startBot() {
                     }
                     return;
                 }
-            }
-
-            // .tesmenu (owner) — kirim carousel menu pakai gambar yang ditanam di pesan (gak perlu
-            // download), dua cara: 'inline' & 'lokasi'. Yang kebuka bener di HP → set MENU_GAMBAR di .env.
-            if (lower === '.tesmenu') {
-                if (!isOwner) { await balas('🙅 Ini buat owner bot doang.'); return; }
-                for (const [mode, ket] of [['inline', 'A · gambar ditanam di pesan'], ['lokasi', 'B · gambar lewat header lokasi']]) {
-                    try {
-                        await NativeFlow.sendMenuCarousel(sock, jidChat, msg, `🧪 *Tes ${ket}*\nGambarnya langsung keliatan tanpa download? Kalau iya, set MENU_GAMBAR=${mode} di .env`, mode);
-                    } catch (e) {
-                        console.warn(`[tesmenu] ${mode} gagal:`, e?.stack || e);
-                        await balas(`❌ Tes ${ket} gagal dikirim: ${e.message}`);
-                    }
-                }
-                return;
             }
 
             // .menu — carousel 4 kartu (Media, Alat, Lainnya, Game); .menu <kategori> / tombol menu_<kategori> → menu teks
