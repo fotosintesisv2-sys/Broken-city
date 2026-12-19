@@ -1,4 +1,7 @@
 [
+  { "tgl": "2026-12-19", "isi": [
+    "💬 .rch bisa ke banyak post sekaligus (maks 20): .rch 🔥 <link post> <link post> ... — tetap 1 reaksi dari akun bot per post"
+  ] },
   { "tgl": "2026-12-18", "isi": [
     "💬 .rch bisa lewat terusan: teruskan post saluran ke chat, terus reply pakai .rch 🥶 (gak perlu nyari link post)",
     "🔧 .rch sekarang pakai link post (ada nomor di akhir), soalnya nyari post terbaru gak dijawab server WA",
