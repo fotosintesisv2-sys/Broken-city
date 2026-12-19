@@ -20,6 +20,10 @@ const {
     isJidBroadcast,                 // shouldIgnoreJid: skip status@broadcast & broadcast list
     proto,                          // enum MediaKeyDomain buat .sv
     normalizeMessageContent,        // buka bungkus pesan (album, ephemeral, dll.) — .storyedit
+    getBinaryNodeChild,             // .rch — baca balasan query w:mex mentah
+    S_WHATSAPP_NET,
+    QueryIds,
+    XWAPaths,
 } = require('baileys');
 const { sendButtons } = require('malvin-btns'); // tombol interaktif — core 'baileys' gak support ini native
 const { Boom }  = require('@hapi/boom');
@@ -2277,6 +2281,38 @@ function rchEmojiPertama(teks) {
     const seg = new Intl.Segmenter('id', { granularity: 'grapheme' });
     for (const { segment } of seg.segment(teks)) if (/\p{Extended_Pictographic}/u.test(segment)) return segment;
     return null;
+}
+
+// Info saluran dari kode undangan. Sama kayak sock.newsletterMetadata('invite', kode),
+// tapi balasannya gak dipaksa JSON: WA kadang ngirim isi <result> biner, dan
+// Baileys (7.1.1 s/d terbaru) langsung JSON.parse → error "is not valid JSON".
+// Kalau biner, ID saluran (120363…) diambil dari isinya & isinya dicatat ke log.
+async function rchMetaSaluran(sock, kode) {
+    const hasil = await sock.query({
+        tag: 'iq',
+        attrs: { id: sock.generateMessageTag(), type: 'get', to: S_WHATSAPP_NET, xmlns: 'w:mex' },
+        content: [{
+            tag: 'query',
+            attrs: { query_id: QueryIds.METADATA },
+            content: Buffer.from(JSON.stringify({ variables: {
+                fetch_creation_time: true, fetch_full_image: false, fetch_viewer_metadata: true,
+                input: { key: kode, type: 'INVITE' },
+            } }), 'utf-8'),
+        }],
+    });
+    const isi = getBinaryNodeChild(hasil, 'result')?.content;
+    if (!isi) return null;
+    const buf = Buffer.isBuffer(isi) ? isi : Buffer.from(isi);
+    const teks = buf.toString('utf-8');
+    if (teks.trimStart().startsWith('{')) {
+        const data = JSON.parse(teks);
+        if (data.errors?.length) throw new Error(data.errors.map(e => e.message || 'error').join(', '));
+        const m = data.data?.[XWAPaths.xwa2_newsletter_metadata];
+        return m?.id ? { id: m.id, nama: m.thread_metadata?.name?.text || null } : null;
+    }
+    console.log(`[rch] balasan metadata bukan JSON (${buf.length} byte): ${buf.subarray(0, 400).toString('hex')}`);
+    const id = buf.toString('latin1').match(/(120363\d{6,})(?:@newsletter)?/);
+    return id ? { id: `${id[1]}@newsletter`, nama: null } : null;
 }
 
 // Cari server_id post terbaru dari balasan newsletterFetchMessages (node mentah).
@@ -9356,9 +9392,9 @@ async function startBot() {
                 const cdRc = cooldown(senderNum, 'rch', CD.rch);
                 if (cdRc) { await balas(tunggu(cdRc)); return; }
                 try {
-                    const meta = await sock.newsletterMetadata('invite', cocok[1]);
+                    const meta = await rchMetaSaluran(sock, cocok[1]);
                     if (!meta?.id) { await balas('❌ Salurannya gak ketemu. Cek lagi link-nya.'); return; }
-                    const nama = meta.thread_metadata?.name?.text || 'saluran itu';
+                    const nama = meta.nama || 'saluran itu';
                     let postId = cocok[2] ? Number(cocok[2]) : rchPostTerbaru(await sock.newsletterFetchMessages(meta.id, 10));
                     if (!postId) { await balas(`❌ Gak nemu post di *${nama}*. Coba pakai link post-nya langsung (ada nomor di akhir).`); return; }
                     try {
@@ -9366,7 +9402,9 @@ async function startBot() {
                     } catch (e) {
                         // Bisa jadi harus ngikutin salurannya dulu → ikutin, terus coba sekali lagi.
                         console.warn(`[rch] reaksi pertama gagal (${e.message}), coba ikutin saluran dulu`);
-                        await sock.newsletterFollow(meta.id);
+                        // Balasan follow juga lewat JSON.parse Baileys; kalau cuma itu yang
+                        // error (SyntaxError), follow-nya bisa jadi udah masuk → lanjut coba.
+                        await sock.newsletterFollow(meta.id).catch(e2 => { if (!(e2 instanceof SyntaxError)) throw e2; });
                         await sock.newsletterReactMessage(meta.id, String(postId), emoji);
                         await balas(`ℹ️ Bot ngikutin *${nama}* dulu biar bisa ngasih reaksi.`);
                     }
