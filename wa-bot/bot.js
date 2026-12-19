@@ -2277,8 +2277,8 @@ async function dlTikTok(url) {
 //   foto   → image_list[].origin_url
 // Biar hemat kredit Apify, urutannya: hasil yang udah pernah dibikin (disimpan
 // di data/stt-cache) → komentar yang udah kebaca sebelumnya (memori, beberapa
-// jam) → daftar komentar web TikTok (gratis, sebagian komentar stiker ikut) →
-// letak komentarnya dicari lewat tikwm (gratis) → ScrapTik cuma di letak itu.
+// jam) → BARENGAN: daftar komentar web TikTok (gratis, sebagian komentar stiker
+// ikut) & letak komentarnya dicari lewat tikwm (gratis) → ScrapTik cuma di letak itu.
 // Balasan web gratis gak dipakai: balasan stiker juga disembunyiin.
 const STT_ACTOR = 'scraptik~tiktok-comments-scraper-api';
 const STT_HAL_MAKS = 6;        // halaman komentar utama (50/halaman) yang dicari
