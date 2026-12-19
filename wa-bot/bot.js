@@ -9389,35 +9389,52 @@ async function startBot() {
             }
 
             // .rch <link post saluran> <emoji> — akun bot ngasih 1 reaksi ke post saluran.
+            // Bisa juga: teruskan post salurannya ke chat, terus reply ".rch <emoji>" —
+            // pesan terusan dari saluran bawa contextInfo.forwardedNewsletterMessageInfo
+            // (newsletterJid + serverMessageId), jadi gak perlu nanya server.
             if (lower === '.rch' || lower.startsWith('.rch ')) {
                 const cocok = text.match(RCH_LINK);
                 const emoji = rchEmojiPertama(text.replace(RCH_LINK, ''));
-                if (!cocok || !emoji) {
-                    await balas(caraPakai('.rch <link post saluran> <emoji>', 'Contoh: .rch https://whatsapp.com/channel/0029Va.../100 😍\n> akun bot cuma bisa ngasih 1 reaksi per post'));
+                // Cek pesan asli yang disimpen bot dulu (contextInfo-nya utuh), baru potongan
+                // quotedMessage (WA belum tentu nyalin forwardedNewsletterMessageInfo ke situ).
+                const rchCi = mc.extendedTextMessage?.contextInfo;
+                const fwd = [normalizeMessageContent(rawMsgCache.get(rchCi?.stanzaId)?.message), quoted]
+                    .flatMap(m => (m ? Object.values(m) : []))
+                    .map(v => v?.contextInfo?.forwardedNewsletterMessageInfo)
+                    .find(f => f?.newsletterJid && f?.serverMessageId);
+                if (!emoji || (!fwd && !cocok)) {
+                    await balas(caraPakai('.rch <link post saluran> <emoji>', 'Contoh: .rch https://whatsapp.com/channel/0029Va.../100 😍\n> atau teruskan post salurannya ke sini, terus reply `.rch 😍`\n> akun bot cuma bisa ngasih 1 reaksi per post'));
                     return;
                 }
-                if (!cocok[2]) {
-                    await balas('📎 Itu link salurannya, bukan link post. Pakai link post-nya (ada nomor di akhir, contoh `…/channel/0029Va…/100`): di saluran, tekan lama post-nya → bagikan/salin tautan.');
+                if (!fwd && !cocok[2]) {
+                    await balas('📎 Itu link salurannya, bukan link post. Cara paling gampang: teruskan (forward) post-nya ke chat ini, terus reply post itu pakai `.rch 🥶`.\n> atau pakai link post yang ada nomor di akhir, contoh `…/channel/0029Va…/100`');
                     return;
                 }
                 const cdRc = cooldown(senderNum, 'rch', CD.rch);
                 if (cdRc) { await balas(tunggu(cdRc)); return; }
                 try {
-                    const meta = await rchMetaSaluran(sock, cocok[1]);
-                    if (!meta?.id) { await balas('❌ Salurannya gak ketemu. Cek lagi link-nya.'); return; }
-                    const nama = meta.nama || 'saluran itu';
-                    console.log(`[rch] saluran ${meta.id}`);
-                    const postId = Number(cocok[2]);
-                    console.log(`[rch] post #${postId}, kirim reaksi ${emoji}`);
+                    let salId, nama, postId;
+                    if (fwd) {
+                        salId = fwd.newsletterJid;
+                        nama = fwd.newsletterName || 'saluran itu';
+                        postId = Number(fwd.serverMessageId);
+                    } else {
+                        const meta = await rchMetaSaluran(sock, cocok[1]);
+                        if (!meta?.id) { await balas('❌ Salurannya gak ketemu. Cek lagi link-nya.'); return; }
+                        salId = meta.id;
+                        nama = meta.nama || 'saluran itu';
+                        postId = Number(cocok[2]);
+                    }
+                    console.log(`[rch] saluran ${salId} post #${postId}${fwd ? ' (dari pesan terusan)' : ''}, kirim reaksi ${emoji}`);
                     try {
-                        await rchKirimReaksi(sock, meta.id, postId, emoji);
+                        await rchKirimReaksi(sock, salId, postId, emoji);
                     } catch (e) {
                         // Bisa jadi harus ngikutin salurannya dulu → ikutin, terus coba sekali lagi.
                         console.warn(`[rch] reaksi pertama gagal (${e.message}), coba ikutin saluran dulu`);
                         // Balasan follow juga lewat JSON.parse Baileys; kalau cuma itu yang
                         // error (SyntaxError), follow-nya bisa jadi udah masuk → lanjut coba.
-                        await sock.newsletterFollow(meta.id).catch(e2 => { if (!(e2 instanceof SyntaxError)) throw e2; });
-                        await rchKirimReaksi(sock, meta.id, postId, emoji);
+                        await sock.newsletterFollow(salId).catch(e2 => { if (!(e2 instanceof SyntaxError)) throw e2; });
+                        await rchKirimReaksi(sock, salId, postId, emoji);
                         await balas(`ℹ️ Bot ngikutin *${nama}* dulu biar bisa ngasih reaksi.`);
                     }
                     await balas(`✅ Reaksi ${emoji} udah dikasih ke post #${postId} di *${nama}*.\n> 1 reaksi dari akun bot (WA cuma ngizinin 1 per akun)`);
