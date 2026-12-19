@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "💬 .rch <link saluran> <emoji>: bot ngasih 1 reaksi ke post saluran WA (tanpa nomor post = post terbaru)",
     "🗑 .setcolor dihapus (tema grup cuma kelihatan di WA yang udah punya fiturnya)",
     "📌 .pin sekarang nyari langsung di Pinterest lewat Apify (pakai APIFY_TOKEN yang sama kayak .stt), hasilnya disimpan 6 jam jadi .pin kata yang sama berikutnya instan & gak ngulang gambar",
     "⚡ .stt makin cepat: halaman komentar yang dicari diminta barengan, dan cek web TikTok jalan bareng pencarian letak komentar",

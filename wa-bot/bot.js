@@ -2266,6 +2266,33 @@ async function dlTikTok(url) {
 }
 
 // ============================================================
+//  .rch — REAKSI KE POST SALURAN WA (1 reaksi dari akun bot)
+// ============================================================
+// Satu akun WA cuma bisa ngasih 1 reaksi per post saluran, jadi .rch cuma
+// ngasih/ganti reaksi dari akun bot sendiri. Link: whatsapp.com/channel/<kode>[/<id post>].
+// Tanpa id post → post terbaru.
+const RCH_LINK = /https?:\/\/(?:www\.)?whatsapp\.com\/channel\/([A-Za-z0-9]+)(?:\/(\d+))?/i;
+
+function rchEmojiPertama(teks) {
+    const seg = new Intl.Segmenter('id', { granularity: 'grapheme' });
+    for (const { segment } of seg.segment(teks)) if (/\p{Extended_Pictographic}/u.test(segment)) return segment;
+    return null;
+}
+
+// Cari server_id post terbaru dari balasan newsletterFetchMessages (node mentah).
+function rchPostTerbaru(node) {
+    let maks = null;
+    const jelajah = (n) => {
+        if (!n || typeof n !== 'object') return;
+        const sid = n.tag === 'message' ? Number(n.attrs?.server_id) : NaN;
+        if (Number.isFinite(sid) && (maks === null || sid > maks)) maks = sid;
+        if (Array.isArray(n.content)) n.content.forEach(jelajah);
+    };
+    jelajah(node);
+    return maks;
+}
+
+// ============================================================
 //  .pin — CARI GAMBAR PINTEREST LEWAT APIFY
 // ============================================================
 // Actor "thescrappa~pinterest-search-scraper" (bayar per hasil: ±$0.000375/pin
@@ -6778,6 +6805,7 @@ const CD = {
     agif:        60,  // .agif — tiap gambar ±1 menit GPU laptop
     storyedit:   45,  // .storyedit — render video ±10–30 dtk di HP
     react:       10,  // .react — sampai 20 pesan stiker sekali jalan
+    rch:         10,  // .rch — 1 reaksi akun bot ke post saluran
     ignotes:     10,  // .ignotes — 1 render ffmpeg ±1 dtk
     layar:       10,  // .igstory / .sleepcall / .tiktokqc / .waiphone / .mlrank — 1 render ffmpeg (cooldown per command)
 };
@@ -7048,6 +7076,7 @@ const MENU_SECTIONS = [
         ['.ul',              'Upload file, dapet link download'],
         ['.tourl',           'Upload foto/video, dapet link'],
         ['.update',          'Catatan update / fitur baru bot (.update semua)'],
+        ['.rch <link> <emoji>', 'Bot ngasih 1 reaksi ke post saluran WA'],
         ['.ping',            'Cek bot nyaut secepet apa'],
         ['.st',              'Status server (RAM, CPU, disk)'],
         ['.rt',              'Udah berapa lama bot nyala'],
@@ -9313,6 +9342,38 @@ async function startBot() {
                     );
                     logBot(s);
                 } catch (e) { console.warn('[gagal giphy]', e?.message); await balas(`❌ Gagal: ${giphyErr(e).replace(/[.!]+$/, '')}.`); }
+                return;
+            }
+
+            // .rch <link saluran>[/<id post>] <emoji> — akun bot ngasih 1 reaksi ke post saluran.
+            if (lower === '.rch' || lower.startsWith('.rch ')) {
+                const cocok = text.match(RCH_LINK);
+                const emoji = rchEmojiPertama(text.replace(RCH_LINK, ''));
+                if (!cocok || !emoji) {
+                    await balas(caraPakai('.rch <link saluran> <emoji>', 'Contoh: .rch https://whatsapp.com/channel/0029Va.../100 😍\n> tanpa nomor post di akhir link = post terbaru\n> akun bot cuma bisa ngasih 1 reaksi per post'));
+                    return;
+                }
+                const cdRc = cooldown(senderNum, 'rch', CD.rch);
+                if (cdRc) { await balas(tunggu(cdRc)); return; }
+                try {
+                    const meta = await sock.newsletterMetadata('invite', cocok[1]);
+                    if (!meta?.id) { await balas('❌ Salurannya gak ketemu. Cek lagi link-nya.'); return; }
+                    const nama = meta.thread_metadata?.name?.text || 'saluran itu';
+                    let postId = cocok[2] ? Number(cocok[2]) : rchPostTerbaru(await sock.newsletterFetchMessages(meta.id, 10));
+                    if (!postId) { await balas(`❌ Gak nemu post di *${nama}*. Coba pakai link post-nya langsung (ada nomor di akhir).`); return; }
+                    try {
+                        await sock.newsletterReactMessage(meta.id, String(postId), emoji);
+                    } catch (e) {
+                        // Bisa jadi harus ngikutin salurannya dulu → ikutin, terus coba sekali lagi.
+                        console.warn(`[rch] reaksi pertama gagal (${e.message}), coba ikutin saluran dulu`);
+                        await sock.newsletterFollow(meta.id);
+                        await sock.newsletterReactMessage(meta.id, String(postId), emoji);
+                        await balas(`ℹ️ Bot ngikutin *${nama}* dulu biar bisa ngasih reaksi.`);
+                    }
+                    await balas(`✅ Reaksi ${emoji} udah dikasih ke post #${postId} di *${nama}*.\n> 1 reaksi dari akun bot (WA cuma ngizinin 1 per akun)`);
+                } catch (e) {
+                    await balas(gagal(e, 'ngasih reaksinya'));
+                }
                 return;
             }
 
