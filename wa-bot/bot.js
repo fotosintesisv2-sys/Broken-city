@@ -4109,6 +4109,53 @@ async function botAdminDi(sock, gid) {
 }
 
 // ============================================================
+//  .setcolor — TEMA OBROLAN (WARNA BUBBLE) BUAT SEMUA ORANG
+// ============================================================
+// Dikirim sebagai protocolMessage tipe CHAT_THEME_SETTING (34) yang isinya
+// chatThemeSetting.colorSchemeId — WA nampilin "X mengubah tema obrolan untuk
+// semua orang". Proto-nya baru ada di protococktail 2.1057788672.0 ke atas
+// (paket proto yang dipakai Baileys 7); versi lama gak kenal tipe ini.
+// ID warna di bawah = yang kelihatan jalan di WA. ID lain bisa dicoba lewat
+// ".setcolor <ID>" (kalau WA gak kenal, warnanya gak berubah).
+const TEMA_WARNA = [
+    { id: 'Default-Blue@Minimal',       nama: 'Blue',              ikon: '🔵' },
+    { id: 'Default-Blue@Tonal@Minimal', nama: 'Blue Tonal',        ikon: '🩵' },
+    { id: 'Emerald@Minimal',            nama: 'Green',             ikon: '🟢' },
+    { id: 'Emerald@Tonal@Minimal',      nama: 'Emerald Tonal',     ikon: '💚' },
+    { id: 'Pink@Minimal',               nama: 'Pink',              ikon: '🩷' },
+    { id: 'Red@Minimal',                nama: 'Red',               ikon: '🔴' },
+    { id: 'Royal-Blue@Minimal',         nama: 'Royal Blue',        ikon: '🔷' },
+    { id: 'Warm-Yellow@Tonal',          nama: 'Warm Yellow Tonal', ikon: '💛' },
+];
+const TEMA_ID_POLA = /^[A-Za-z0-9-]+(@[A-Za-z0-9-]+)+$/;
+
+function temaDidukung() {
+    return proto.Message.ProtocolMessage?.Type?.CHAT_THEME_SETTING !== undefined
+        && typeof proto.Message.ChatThemeSetting === 'function';
+}
+
+// Cari tema dari nama ("warm yellow tonal"), ID ("Pink@Minimal"), atau "hapus".
+function cariTema(arg) {
+    const a = arg.trim().toLowerCase();
+    if (['hapus', 'reset', 'default'].includes(a)) return { hapus: true, nama: 'bawaan' };
+    const ada = TEMA_WARNA.find(t => t.id.toLowerCase() === a || t.nama.toLowerCase() === a);
+    if (ada) return ada;
+    if (TEMA_ID_POLA.test(arg.trim())) return { id: arg.trim(), nama: arg.trim(), ikon: '🎨' };
+    return null;
+}
+
+// colorSchemeId null = hapus tema (balik ke bawaan)
+async function kirimTema(sock, jid, colorSchemeId) {
+    const chatThemeSetting = colorSchemeId
+        ? { settingTimestampMs: Date.now(), colorSchemeId }
+        : { settingTimestampMs: Date.now(), clearTheme: true };
+    const m = generateWAMessageFromContent(jid, {
+        protocolMessage: { type: proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING, chatThemeSetting },
+    }, { userJid: sock.user.id });
+    await sock.relayMessage(jid, m.message, { messageId: m.key.id });
+}
+
+// ============================================================
 //  HISTORI GRUP (.histori) — siapa ganti nama/foto/deskripsi/setelan grup dll
 // ============================================================
 // WA ngirim tiap perubahan grup ke bot sebagai pesan sistem (messageStubType)
@@ -7031,6 +7078,7 @@ const MENU_SECTIONS = [
         ['.warnlist',        'Daftar warn'],
         ['.setwarn <n>',     'Berapa warn sebelum di-kick'],
         ['.groupset',        'Lihat setelan grup'],
+        ['.setcolor',        'Ganti tema/warna bubble chat grup buat semua orang'],
     ]},
     { key: 'game', alias: ['games'], icon: '🎮', title: 'Game', blurb: 'main langsung di chat (WA Android)', items: [
         ['.game',            'Daftar game + tombolnya'],
@@ -7792,6 +7840,40 @@ async function startBot() {
             }
             // Blokir semua command kalau mute aktif (kecuali owner biar bisa unmute)
             if (global.mutedChats.has(jidChat) && !isOwner) return;
+
+            // .setcolor [nama/ID/hapus] — ganti tema obrolan (warna bubble) buat semua
+            // orang di chat ini. Tanpa argumen: kirim daftar pilihan (tap = ".setcolor <ID>").
+            if (lower === '.setcolor' || lower.startsWith('.setcolor ')) {
+                if (isGroup && !(isOwner || isAdmin)) { await balas('🙅 Ini khusus admin grup'); return; }
+                if (!temaDidukung()) {
+                    await balas('⚙️ Library WA di bot ini belum kenal fitur tema obrolan. Owner perlu jalanin `npm i protococktail@2.1057788672.0` di folder bot, terus restart bot.');
+                    return;
+                }
+                const arg = text.slice('.setcolor'.length).trim();
+                if (!arg) {
+                    const res = await NativeFlow.sendInteractive(sock, jidChat, {
+                        text: `Pilih tema atau warna bubble chat untuk ${isGroup ? 'grup' : 'obrolan'} ini.`,
+                        footer: `${BOT_NAME} · berlaku buat semua orang`,
+                        buttons: [{ type: 'select', text: '🎨 Pilih tema', title: 'Tema obrolan', rows: [
+                            ...TEMA_WARNA.map(t => ({ id: `.setcolor ${t.id}`, title: `${t.ikon} ${t.nama}`, description: t.id })),
+                            { id: '.setcolor hapus', title: '🗑 Hapus tema', description: 'Balik ke tema bawaan' },
+                        ] }],
+                    }, { quoted: msg });
+                    // Fallback teks nyuruh balas angka, tapi daftar ini gak pakai sesi tombol,
+                    // jadi kasih tahu cara ketiknya.
+                    if (res.mode === 'fallback') await balas('☝️ Buat fitur ini, ketik namanya aja: `.setcolor pink`, `.setcolor warm yellow tonal`, atau `.setcolor hapus`.');
+                    return;
+                }
+                const tema = cariTema(arg);
+                if (!tema) { await balas(`❌ Tema "${arg}" gak ada. Ketik \`.setcolor\` buat lihat daftarnya.`); return; }
+                try {
+                    await kirimTema(sock, jidChat, tema.hapus ? null : tema.id);
+                } catch (e) { await balas(gagal(e, 'ganti temanya')); return; }
+                const catatan = isGroup && await botAdminDi(sock, jidChat) === false
+                    ? '\n> kalau warnanya gak berubah, jadiin bot admin dulu' : '';
+                await balas(tema.hapus ? `✅ Tema obrolan dibalikin ke bawaan.${catatan}` : `✅ Warna *${tema.nama}* berhasil diterapkan.${catatan}`);
+                return;
+            }
 
             // .mute @user [durasi] / .unmute @user / .mutelist — admin grup.
             // (.mute & .unmute TANPA tag tetap fitur lama di atas: bot diem di chat ini, owner.)

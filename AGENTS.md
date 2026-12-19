@@ -190,6 +190,13 @@ sticker WA. Kode: cari judul bagian `.stt — STIKER / FOTO DARI KOMENTAR TIKTOK
 - ScrapTik: `listComments_cursor: 0` bikin respons kosong (jangan dikirim kalau 0);
   `count` > 50 gak nambah isi, malah ngelompatin komentar.
 
+### `.setcolor`
+Ganti tema obrolan (warna bubble) buat semua orang: `protocolMessage` tipe
+`CHAT_THEME_SETTING` (34) + `chatThemeSetting.colorSchemeId`. Proto-nya baru ada di
+`protococktail` 2.1057788672.0 (paket proto Baileys 7); versi lama gak kenal, bot
+bakal bilang ke owner buat `npm i protococktail@2.1057788672.0`. Daftar ID warna
+(`TEMA_WARNA`) diambil dari yang kelihatan jalan di WA, jangan ditambah ID tebakan.
+
 ### `.mlrank`
 Gambar aslinya milik pihak lain, jadi ada di `assets/ml/` (gitignored), cuma di HP owner.
 
