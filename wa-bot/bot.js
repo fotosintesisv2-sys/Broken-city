@@ -79,6 +79,8 @@ const CFG = {
     RAPIDAPI_KEY: env('RAPIDAPI_KEY'),                   // .ig tier 1
     // SocialKit (socialkit.dev) — fallback downloader Instagram kalau RapidAPI kena limit
     SOCIALKIT_KEY: env('SOCIALKIT_KEY'),
+    // .stt — ScrapTik di Apify (apify.com → Settings → API & Integrations)
+    APIFY_TOKEN:  env('APIFY_TOKEN'),
     // SerpApi (serpapi.com) — dipakai buat .pin (cari gambar random dari Pinterest)
     SERPAPI_KEY:  env('SERPAPI_KEY'),
     // remove.bg (lama, pindah ke Canva 1 Des 2026) — dipakai paling akhir di .rb
@@ -2260,6 +2262,253 @@ async function dlTikTok(url) {
     return { type: 'video', path: p, title: data.title || '' };
 }
 
+// ============================================================
+//  .stt — STIKER / FOTO DARI KOMENTAR TIKTOK
+// ============================================================
+// Link komentar (TikTok → tekan lama komentar → Bagikan → Salin tautan) itu
+// link video plus ?share_comment_id=<id komentar>. Daftar komentar yang dikasih
+// TikTok ke pengunjung web (login atau nggak) cuma sebagian dan komentar stiker
+// sering gak ikut; tikwm lihat semua komentar tapi buang data stikernya. Jadi
+// daftar komentarnya diambil lewat ScrapTik di Apify (API aplikasi TikTok,
+// bayar per request, butuh APIFY_TOKEN). Datanya JSON mentah TikTok:
+//   stiker → cmt_sticker_struct.animated_url / static_url (webp, sering animasi)
+//   foto   → image_list[].origin_url
+const STT_ACTOR = 'scraptik~tiktok-comments-scraper-api';
+const STT_HAL_MAKS = 6;        // halaman komentar utama (50/halaman) yang dicari
+const STT_INDUK_MAKS = 5;      // komentar yang balasannya ikut dicari kalau belum ketemu
+const STT_GAMBAR_MAKS = 10 * 1024 * 1024;
+const STT_UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36';
+
+// Error yang pesannya boleh langsung ditampilin ke user apa adanya.
+class SttError extends Error {}
+
+// Buka link pendek (vt/vm.tiktok.com) sampai dapet link panjang, lalu ambil
+// ID video & ID komentarnya. Cuma ngikutin redirect ke domain tiktok.com.
+async function sttUraiLink(link) {
+    let url = link;
+    for (let i = 0; i < 5; i++) {
+        const u = new URL(url);
+        if (!/(^|\.)tiktok\.com$/i.test(u.hostname)) throw new SttError('Itu bukan link TikTok.');
+        const cid = u.searchParams.get('share_comment_id');
+        const vid = u.searchParams.get('share_item_id') || (u.pathname.match(/\/(?:video|photo)\/(\d+)/) || u.pathname.match(/\/v\/(\d+)/) || [])[1];
+        if (cid && vid) return { vid, cid };
+        if (vid) throw new SttError('Itu link video, bukan link komentar. Di TikTok: tekan lama komentarnya → Bagikan → Salin tautan.');
+        const r = await axios.get(url, { maxRedirects: 0, validateStatus: () => true, timeout: 20000,
+            headers: { 'User-Agent': STT_UA }, responseType: 'stream' });
+        r.data.destroy?.();
+        const lok = r.headers?.location;
+        if (!(r.status >= 300 && r.status < 400) || !lok) break;
+        url = new URL(lok, url).href;
+    }
+    throw new SttError('Link-nya gak bisa dibuka jadi link komentar TikTok. Pastiin itu link dari Bagikan → Salin tautan di komentar.');
+}
+
+// Satu request ScrapTik (sekali jalan actor di Apify), balikin objek respons TikTok.
+async function sttScraptik(input) {
+    let r;
+    try {
+        r = await axios.post(`https://api.apify.com/v2/acts/${STT_ACTOR}/run-sync-get-dataset-items?timeout=120`, input, {
+            headers: { Authorization: `Bearer ${CFG.APIFY_TOKEN}`, 'Content-Type': 'application/json' },
+            timeout: 150000,
+        });
+    } catch (e) {
+        const st = e.response?.status;
+        if (st === 401) throw new SttError('APIFY_TOKEN ditolak Apify (salah atau udah dihapus). Cek lagi token-nya di .env.');
+        if (st === 402 || st === 403) throw new SttError('Kredit Apify-nya abis atau akunnya dibatasi. Cek di console.apify.com → Billing.');
+        throw e;
+    }
+    const d = Array.isArray(r.data) ? r.data[0] : null;
+    if (!d || typeof d !== 'object') throw new Error('balasan ScrapTik kosong');
+    if (d.status_code && d.status_code !== 0) throw new Error(`TikTok nolak permintaan (status ${d.status_code}${d.status_msg ? ': ' + d.status_msg : ''})`);
+    return d;
+}
+
+// Cari komentar `cid` di video `vid`: komentar utama dulu, lalu balasan dari
+// beberapa komentar yang punya balasan. onCariBalasan dipanggil sekali kalau
+// pencarian lanjut ke balasan (biar user tahu kenapa lama).
+async function sttCariKomentar(vid, cid, onCariBalasan) {
+    const induk = [];
+    let cursor = 0;
+    for (let hal = 0; hal < STT_HAL_MAKS; hal++) {
+        // listComments_cursor: 0 bikin ScrapTik balas kosong, jadi cuma dikirim mulai halaman 2.
+        const d = await sttScraptik({ listComments_awemeId: vid, listComments_count: 50, ...(cursor ? { listComments_cursor: cursor } : {}) });
+        for (const c of d.comments || []) {
+            if (c.cid === cid) return c;
+            if (c.reply_comment_total > 0) induk.push(c);
+        }
+        if (!d.has_more || d.cursor === undefined || d.cursor === cursor) break;
+        cursor = d.cursor;
+    }
+    if (induk.length && onCariBalasan) await onCariBalasan();
+    induk.sort((a, b) => b.reply_comment_total - a.reply_comment_total);
+    for (const p of induk.slice(0, STT_INDUK_MAKS)) {
+        let rc = 0;
+        for (let hal = 0; hal < 2; hal++) {
+            const d = await sttScraptik({ commentReplies_commentId: p.cid, commentReplies_awemeId: vid, commentReplies_count: 50, ...(rc ? { commentReplies_cursor: rc } : {}) });
+            const hit = (d.comments || []).find(c => c.cid === cid);
+            if (hit) return hit;
+            if (!d.has_more || d.cursor === undefined || d.cursor === rc) break;
+            rc = d.cursor;
+        }
+    }
+    return null;
+}
+
+// Daftar URL media komentar, urut dari yang paling bagus.
+function sttMediaKomentar(c) {
+    const st = c.cmt_sticker_struct;
+    const daftar = (o) => (o?.url_list || []).filter(Boolean);
+    if (st) {
+        const urls = [];
+        for (const k of ['animated_url', 'static_url'])
+            for (const r of ['high_resolution_url', 'mid_resolution_url', 'low_resolution_url'])
+                for (const u of daftar(st[k]?.[r])) if (!urls.includes(u)) urls.push(u);
+        if (urls.length) return { jenis: 'stiker', urls };
+    }
+    const img = (c.image_list || [])[0];
+    if (img) {
+        const urls = [...daftar(img.origin_url), ...daftar(img.crop_url)];
+        if (urls.length) return { jenis: 'foto', urls };
+    }
+    return null;
+}
+
+async function sttUnduh(urls) {
+    let lastErr;
+    for (const u of urls) {
+        try {
+            const r = await axios.get(u, { responseType: 'arraybuffer', timeout: 30000, maxContentLength: STT_GAMBAR_MAKS,
+                headers: { 'User-Agent': STT_UA, Referer: 'https://www.tiktok.com/' } });
+            const buf = Buffer.from(r.data);
+            if (buf.length > 100) return buf;
+            lastErr = new Error('file gambarnya kosong');
+        } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error('gambarnya gak bisa diunduh');
+}
+
+const sttWebpAnimasi = (buf) => buf.length > 30 && buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 16) === 'WEBPVP8X' && (buf[20] & 0x02) !== 0;
+
+// Durasi tiap frame webp animasi (ms), urut sesuai frame.
+function webpDurasiFrame(buf) {
+    const out = [];
+    for (let i = 12; i + 8 <= buf.length;) {
+        const n = buf.readUInt32LE(i + 4);
+        if (buf.toString('ascii', i, i + 4) === 'ANMF' && n >= 16) out.push(buf.readUIntLE(i + 8 + 12, 3));
+        i += 8 + n + (n & 1);
+    }
+    return out;
+}
+
+// webp format sederhana (satu chunk VP8 / VP8L) → format extended (VP8X), biar
+// info pack (EXIF) bisa ditempel. libwebp nyimpen gambar yang gak ada bagian
+// transparannya dalam format sederhana. Yang udah VP8X dibalikin apa adanya.
+function webpJadiVP8X(buf) {
+    const jenis = buf.toString('ascii', 12, 16);
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP' || jenis === 'VP8X') return buf;
+    let w, h, alpha = false;
+    if (jenis === 'VP8 ' && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+        w = buf.readUInt16LE(26) & 0x3fff; h = buf.readUInt16LE(28) & 0x3fff;
+    } else if (jenis === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+        const b = buf.readUInt32LE(21);
+        w = (b & 0x3fff) + 1; h = ((b >>> 14) & 0x3fff) + 1; alpha = ((b >>> 28) & 1) === 1;
+    } else return buf;
+    const vp8x = Buffer.alloc(18);
+    vp8x.write('VP8X', 0, 'ascii'); vp8x.writeUInt32LE(10, 4);
+    vp8x[8] = alpha ? 0x10 : 0;
+    vp8x.writeUIntLE(w - 1, 12, 3); vp8x.writeUIntLE(h - 1, 15, 3);
+    const out = Buffer.concat([buf.subarray(0, 12), vp8x, buf.subarray(12)]);
+    out.writeUInt32LE(out.length - 8, 4);
+    return out;
+}
+
+// Gambar/stiker TikTok → path webp sticker WA 512x512 (bentuk asli, sisa transparan).
+// ffmpeg gak bisa baca webp animasi, jadi frame-nya dipecah ImageMagick dulu
+// (sama kayak .tovid), lalu disusun ulang ffmpeg pakai durasi frame aslinya.
+// Return { path, animasi }.
+async function sttJadiSticker(buf) {
+    const pasKotak = (size) => `scale=${size}:${size}:force_original_aspect_ratio=decrease,format=rgba,` +
+        `pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1`;
+    if (!sttWebpAnimasi(buf)) {
+        const inp = tmp('img'), out = tmp('webp');
+        fs.writeFileSync(inp, buf);
+        try {
+            await execFileP('ffmpeg', ['-v', 'error', '-y', '-i', inp, '-frames:v', '1', '-vf', pasKotak(512),
+                '-c:v', 'libwebp', '-lossless', '0', '-q:v', '80', '-compression_level', '6', out]);
+            return { path: out, animasi: false };
+        } catch (e) { clean(out); throw new Error(ffErr(e)); }
+        finally { clean(inp); }
+    }
+    const inp = tmp('webp');
+    const dir = path.join(CFG.DL_DIR, `stt_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+    fs.writeFileSync(inp, buf);
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+        try { await magickRun(`"${inp}" -coalesce "${dir}/f_%04d.png"`); }
+        catch (e) {
+            // Tanpa ImageMagick: kirim stiker aslinya apa adanya kalau ukurannya masih aman.
+            if (buf.length <= STICKER_MAX_BYTES) {
+                console.warn('[stt] ImageMagick gagal, stiker dikirim apa adanya:', e.message.slice(0, 200));
+                const out = tmp('webp'); fs.writeFileSync(out, buf);
+                return { path: out, animasi: true };
+            }
+            throw new SttError('Stiker animasinya perlu ImageMagick buat diubah. Pasang dulu di Termux: pkg install imagemagick');
+        }
+        const frames = fs.readdirSync(dir).filter(f => f.endsWith('.png')).sort();
+        if (!frames.length) throw new Error('frame stikernya gak bisa diambil');
+        const dur = webpDurasiFrame(buf);
+        const ms = (i) => { const v = dur[i]; return v > 10 ? v : 100; };   // 0/≤10ms → 100ms (aturan browser)
+        // Animasinya dipotong maks 8 detik (sama kayak .vs) biar ukurannya muat.
+        const list = []; let total = 0, n = 0;
+        for (; n < frames.length && total < 8000; n++) {
+            list.push(`file '${path.join(dir, frames[n])}'`, `duration ${(ms(n) / 1000).toFixed(3)}`);
+            total += ms(n);
+        }
+        list.push(list[list.length - 2]);   // concat: frame terakhir ditulis ulang biar durasinya kepakai
+        const listPath = path.join(dir, 'list.txt');
+        fs.writeFileSync(listPath, list.join('\n') + '\n');
+        const fpsAsli = Math.round(1000 * n / total);
+        let lastErr;
+        for (const a of [{ size: 512, q: 70, fps: 20 }, { size: 512, q: 55, fps: 15 }, { size: 400, q: 50, fps: 12 }, { size: 320, q: 40, fps: 10 }]) {
+            const out = tmp('webp');
+            try {
+                await execFileP('ffmpeg', ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath,
+                    '-vf', `fps=${Math.max(1, Math.min(a.fps, fpsAsli || a.fps))},${pasKotak(a.size)}`,
+                    '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(a.q), '-compression_level', '6', '-loop', '0', '-an', out]);
+                if (fs.statSync(out).size <= STICKER_MAX_BYTES) return { path: out, animasi: true };
+                clean(out); lastErr = new Error('hasilnya masih kegedean');
+            } catch (e) { clean(out); lastErr = new Error(ffErr(e)); }
+        }
+        throw lastErr;
+    } finally {
+        clean(inp);
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
+}
+
+// Link komentar TikTok → { path webp siap kirim, jenis, animasi, nama }.
+async function stikerDariKomentarTikTok(link, onCariBalasan) {
+    const { vid, cid } = await sttUraiLink(link);
+    const c = await sttCariKomentar(vid, cid, onCariBalasan);
+    if (!c) throw new SttError('Komentarnya gak ketemu. Mungkin udah dihapus, atau balasan yang nyelip terlalu dalam.');
+    const media = sttMediaKomentar(c);
+    if (!media) throw new SttError('Komentar itu gak ada stiker atau fotonya, cuma tulisan.');
+    const buf = await sttUnduh(media.urls);
+    const st = await sttJadiSticker(buf);
+    const nama = c.user?.nickname || c.user?.unique_id || '';
+    try {
+        const ex = webpAddExif(webpJadiVP8X(fs.readFileSync(st.path)), {
+            'sticker-pack-id': randomUUID(),
+            'sticker-pack-name': 'AkaneBot✨',
+            'sticker-pack-publisher': nama ? `TikTok · ${nama}` : 'TikTok',
+            emojis: ['✨'],
+        });
+        fs.writeFileSync(st.path, ex);
+    } catch (e) { console.warn('[stt] info pack gak ketempel:', e.message); }
+    return { ...st, jenis: media.jenis, nama };
+}
+
 // Video → mp3: -map 0:a:0 = jalur audio PERTAMA aja (sebagian video TikTok punya
 // 2 jalur audio; "-map a" bikin ffmpeg gagal nulis mp3). -ac 2 -ar 44100 = format
 // output dipatok: video TikTok ada yang channel layout-nya ganti di tengah file
@@ -4258,13 +4507,7 @@ async function stickerFromVideoFile(inp, attempts = STICKER_VIDEO_ATTEMPTS) {
 
 // Total durasi animasi webp (jumlah durasi tiap frame ANMF), dalam ms.
 function webpAnimDurationMs(buf) {
-    let ms = 0;
-    for (let i = 12; i + 8 <= buf.length;) {
-        const n = buf.readUInt32LE(i + 4);
-        if (buf.toString('ascii', i, i + 4) === 'ANMF' && n >= 16) ms += buf.readUIntLE(i + 8 + 12, 3);
-        i += 8 + n + (n & 1);
-    }
-    return ms;
+    return webpDurasiFrame(buf).reduce((a, b) => a + b, 0);
 }
 
 // Sticker bersuara: animasi SEPANJANG suaranya (maks 30 dtk), biar gambar & suara
@@ -6218,6 +6461,7 @@ const CD = {
     yta:         10,  // audio YouTube — terpisah dari cooldown video
     tt:          10,
     tta:         10,  // audio TikTok — terpisah dari cooldown video
+    stt:         15,  // .stt — tiap pencarian = request ScrapTik berbayar (Apify)
     game:        15,  // kirim kartu game HTML
     play:        10,  // preview 60 detik — lebih ringan
     playfull:    15,  // download full + render card video — lebih berat
@@ -6410,6 +6654,7 @@ const MENU_SECTIONS = [
         ['.brat <teks>',     'Sticker teks gaya "brat"'],
         ['.smeme <atas>|<bawah>', 'Sticker meme dari foto/sticker (emoji bisa)'],
         ['.stickerly <kata>','Cari sticker online'],
+        ['.stt <link>',      'Stiker/foto dari komentar TikTok jadi sticker (pakai link komentar)'],
         ['.addrstik <nama>', 'Simpen sticker buat reaksi (reply sticker-nya)'],
         ['.react <nama> [n]','Tempel sticker jadi reaksi di pesan (reply pesannya, maks 20)'],
         ['.reactlibrary',    'Liat semua sticker reaksi yang kesimpen'],
@@ -8427,6 +8672,25 @@ async function startBot() {
                 const cd = cooldown(senderNum, cdKey, CD[cdKey]);
                 if (cd) { await balas(tunggu(cd)); return; }
                 await doTtDownload(isAud ? 'audio' : 'video', url);
+                return;
+            }
+
+            // .stt <link komentar> — stiker / foto dari komentar TikTok jadi sticker WA.
+            if (/^\.stt(\s|$)/.test(lower)) {
+                const url = text.split(/\s+/).slice(1).join(' ').trim();
+                if (!url) { await balas('💡 *Cara pakai:* `.stt <link komentar TikTok>`\n> Di TikTok: tekan lama komentarnya → Bagikan → Salin tautan'); return; }
+                if (!isValidUrl(url)) { await balas('❌ Itu bukan link. Link harus diawali http:// atau https://'); return; }
+                if (!CFG.APIFY_TOKEN) { await balas('🔑 Fitur ini butuh APIFY_TOKEN di .env (akun gratis di apify.com → Settings → API & Integrations).'); return; }
+                const cd = cooldown(senderNum, 'stt', CD.stt);
+                if (cd) { await balas(tunggu(cd)); return; }
+                await balas(pick(['⏳ Lagi ambil stikernya dari komentar TikTok...', '⏳ Bentar, lagi nyari komentarnya di TikTok...']));
+                try {
+                    const r = await stikerDariKomentarTikTok(url, () => balas('🔎 Belum ketemu di komentar utama, lagi nyari di balasan...'));
+                    await kirimSticker(r.path);
+                } catch (e) {
+                    if (e instanceof SttError) await balas(`❌ ${e.message}`);
+                    else await balas(gagal(e, 'ambil stiker TikTok'));
+                }
                 return;
             }
 
@@ -11081,7 +11345,7 @@ async function startBot() {
                     else if (usage.sec === 'grup' && !(isOwner || isAdmin)
                              && !['.listmember', '.groupinfo', '.warnlist', '.groupset'].includes(word)) note = '🙅 Ini khusus admin grup';
                     else if (/\(admin\)/.test(usage.desc) && !(isOwner || isAdmin)) note = '🙅 Ini khusus admin grup';
-                    else if (['sticker', 'img', 'vid'].includes(usage.sec) && !['.brat', '.stickerly', '.getpp', '.qr', '.ss'].includes(word))
+                    else if (['sticker', 'img', 'vid'].includes(usage.sec) && !['.brat', '.stickerly', '.stt', '.getpp', '.qr', '.ss'].includes(word))
                         note = '📎 Kirim medianya pakai caption perintah ini, atau reply medianya terus ketik perintahnya';
                     await balas(`💡 *Cara pakai:* \`${usage.usage}\`\n> ${usage.desc}${note ? '\n\n' + note : ''}`);
                     return;
