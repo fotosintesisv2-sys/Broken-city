@@ -1,0 +1,6 @@
+Emoji di folder emoji/ (dan yang ikut tergambar di template.png) dari Twemoji
+(https://github.com/jdecked/twemoji), (c) Twitter, Inc dan kontributor lain,
+lisensi CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+
+template.png dibikin dari buat_template.py (font Inter, lisensi SIL OFL 1.1,
+lihat ../fonts/OFL-Inter.txt).
