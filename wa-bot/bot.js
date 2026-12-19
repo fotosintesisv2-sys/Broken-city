@@ -2285,6 +2285,8 @@ const STT_HAL_MAKS = 6;        // halaman komentar utama (50/halaman) yang dicar
 const STT_INDUK_MAKS = 3;      // komentar yang balasannya ikut dicari kalau belum ketemu
 const STT_TIKWM_HAL_MAKS = 10;     // halaman komentar utama tikwm (gratis) buat nyari letak
 const STT_TIKWM_INDUK_MAKS = 30;   // komentar yang daftar balasannya dicek di tikwm (±1 dtk/komentar)
+const STT_LETAK_MS = 10 * 60 * 1000; // daftar komentar per video disimpan segini lama
+const STT_LETAK_MAKS = 30;          // jumlah video yang daftarnya disimpan
 const STT_UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const STT_CACHE_DIR = path.join(__dirname, 'data', 'stt-cache');
 const STT_CACHE_MAKS = 150;    // jumlah stiker jadi yang disimpan (yang paling lama dibuang)
@@ -2391,30 +2393,95 @@ async function sttTikwm(jalur, params) {
     if (r.data?.code !== 0 || !r.data?.data) throw new Error(`tikwm: ${r.data?.msg || 'balasan kosong'}`);
     return r.data.data;
 }
-// Return { letak: 'utama' } | { letak: 'balasan', induk } | null (gak ada di
-// mana pun, mis. komentar yang dilipat/disembunyiin TikTok atau udah dihapus).
-async function sttCariLetak(vid, cid, onCariBalasan) {
-    const induk = [];
+// Detik pembuatan komentar: 32 bit atas ID komentar TikTok = waktu unix.
+const sttDetikKomentar = (id) => { try { return Number(BigInt(id) >> 32n); } catch { return 0; } };
+
+// Daftar balasan web TikTok (gratis, gak dibatasi 1/detik) cuma dipakai buat
+// ngitung balasan yang DISEMBUNYIIN (biasanya balasan stiker): web ngasih balasan
+// teks aja. Return { tampil:Set } | null kalau gagal dibaca.
+async function sttBalasanWeb(vid, pid, total) {
+    const tampil = new Set();
+    let cursor = 0;
+    for (let hal = 0; hal < 5; hal++) {
+        const r = await axios.get('https://www.tiktok.com/api/comment/list/reply/', {
+            params: { aid: 1988, item_id: vid, comment_id: pid, count: 50, cursor },
+            timeout: 15000, responseType: 'text', transformResponse: (x) => x,
+            headers: { 'User-Agent': STT_UA_WEB, Referer: 'https://www.tiktok.com/' } });
+        if (!r.data) return null;
+        const d = JSON.parse(r.data);
+        for (const c of d.comments || []) tampil.add(c.cid);
+        if (!d.has_more || tampil.size >= total || d.cursor === undefined || d.cursor === cursor) break;
+        cursor = d.cursor;
+    }
+    return { tampil };
+}
+
+// Daftar komentar utama per video (dari tikwm) + jumlah balasan yang
+// disembunyiin web, disimpan sebentar biar link lain dari video yang sama
+// langsung kecari. Komentar yang dibuat SETELAH daftar disimpan gak pakai
+// simpanan ini (bisa aja belum kebaca).
+const _sttLetak = new Map();   // vid → { t, utama:Set, induk:[{id,total,hilang,tampil}], balasan:Map(pid→Set) }
+async function sttDaftarVideo(vid, cid) {
+    const lama = _sttLetak.get(vid);
+    if (lama && Date.now() - lama.t < STT_LETAK_MS && sttDetikKomentar(cid) * 1000 < lama.t - 60000) return { daftar: lama };
+    const daftar = { t: Date.now(), utama: new Set(), induk: [], balasan: new Map() };
     let cursor = 0;
     for (let hal = 0; hal < STT_TIKWM_HAL_MAKS; hal++) {
         const d = await sttTikwm('comment/list/', { url: `https://www.tiktok.com/@_/video/${vid}`, count: 50, cursor });
         for (const c of d.comments || []) {
-            if (c.id === cid) return { letak: 'utama' };
-            if (c.reply_total > 0) induk.push(c);
+            if (c.id === cid) return { utama: true };   // ketemu: gak perlu baca sisanya
+            daftar.utama.add(c.id);
+            if (c.reply_total > 0) daftar.induk.push({ id: c.id, total: c.reply_total, hilang: Infinity, tampil: null });
         }
         if (!d.hasMore || d.cursor === undefined || d.cursor === cursor) break;
         cursor = d.cursor;
     }
-    if (induk.length && onCariBalasan) await onCariBalasan();
-    induk.sort((a, b) => b.reply_total - a.reply_total);
-    for (const p of induk.slice(0, STT_TIKWM_INDUK_MAKS)) {
-        let rc = 0;
-        for (let hal = 0; hal < 3; hal++) {
-            const d = await sttTikwm('comment/reply', { video_id: vid, comment_id: p.id, count: 50, cursor: rc });
-            if ((d.comments || []).some(c => c.id === cid)) return { letak: 'balasan', induk: p.id };
-            if (!d.hasMore || d.cursor === undefined || d.cursor === rc) break;
-            rc = d.cursor;
+    // Hitung balasan yang disembunyiin per komentar, 8 sekaligus (±1 dtk total).
+    let i = 0;
+    const kerja = async () => {
+        while (i < daftar.induk.length) {
+            const p = daftar.induk[i++];
+            try {
+                const w = await sttBalasanWeb(vid, p.id, p.total);
+                if (w) { p.tampil = w.tampil; p.hilang = Math.max(0, p.total - w.tampil.size); }
+            } catch { /* tetap dianggap mungkin (hilang = Infinity) */ }
         }
+    };
+    await Promise.all(Array.from({ length: 8 }, kerja));
+    _sttLetak.delete(vid);
+    _sttLetak.set(vid, daftar);
+    while (_sttLetak.size > STT_LETAK_MAKS) _sttLetak.delete(_sttLetak.keys().next().value);
+    return { daftar };
+}
+
+// Return { letak: 'utama' } | { letak: 'balasan', induk } | null (gak ada di
+// mana pun, mis. komentar yang dilipat/disembunyiin TikTok atau udah dihapus).
+async function sttCariLetak(vid, cid, onCariBalasan) {
+    const { utama, daftar } = await sttDaftarVideo(vid, cid);
+    if (utama || daftar.utama.has(cid)) return { letak: 'utama' };
+    const detik = sttDetikKomentar(cid);
+    // Balasan selalu lebih baru dari komentar induknya.
+    const calon = daftar.induk.filter(p => !detik || sttDetikKomentar(p.id) <= detik);
+    const kelihatan = calon.find(p => p.tampil?.has(cid));   // balasan biasa (bukan stiker)
+    if (kelihatan) return { letak: 'balasan', induk: kelihatan.id };
+    // Balasan stiker pasti bikin jumlah balasan di web kurang dari aslinya.
+    const urut = calon.filter(p => p.hilang > 0).sort((a, b) => b.hilang - a.hilang || b.total - a.total);
+    let dikabari = false;
+    for (const p of urut.slice(0, STT_TIKWM_INDUK_MAKS)) {
+        let ids = daftar.balasan.get(p.id);
+        if (!ids) {
+            if (!dikabari && onCariBalasan) { dikabari = true; await onCariBalasan(); }
+            ids = new Set();
+            let rc = 0;
+            for (let hal = 0; hal < 3; hal++) {
+                const d = await sttTikwm('comment/reply', { video_id: vid, comment_id: p.id, count: 50, cursor: rc });
+                for (const c of d.comments || []) ids.add(c.id);
+                if (!d.hasMore || d.cursor === undefined || d.cursor === rc) break;
+                rc = d.cursor;
+            }
+            daftar.balasan.set(p.id, ids);
+        }
+        if (ids.has(cid)) return { letak: 'balasan', induk: p.id };
     }
     return null;
 }
@@ -2465,7 +2532,7 @@ async function sttCariKomentar(vid, cid, onCariBalasan) {
     try { letak = await sttCariLetak(vid, cid, onCariBalasan); }
     catch (e) { console.warn('[stt] tikwm gagal, ScrapTik nyari sendiri:', e.message); letak = undefined; }
     if (letak === null) {
-        throw new SttError('Komentarnya gak ketemu. Kemungkinan komentar itu disembunyiin TikTok (masuk bagian komentar yang dilipat) atau udah dihapus, jadi gak bisa diambil.');
+        throw new SttError('Komentarnya gak ketemu. Kemungkinan komentar itu disembunyiin TikTok (masuk bagian komentar yang dilipat) atau udah dihapus, jadi gak bisa diambil. Jatah .stt kamu gak kepotong.');
     }
     if (letak?.letak === 'balasan') return sttScraptikBalasan(vid, letak.induk, cid);
     // Kalau tikwm udah mastiin ada di komentar utama, cari sampai sejauh tikwm nyari.
