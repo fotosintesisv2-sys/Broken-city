@@ -7891,7 +7891,8 @@ async function startBot() {
                 // Server nerima ≠ pasti diterapin HP orang, jadi bilangnya "dikirim".
                 const catatan = isGroup && await botAdminDi(sock, jidChat) === false
                     ? '\n> kalau warnanya gak berubah, jadiin bot admin dulu' : '';
-                await balas(tema.hapus ? `✅ Perintah balikin tema ke bawaan udah dikirim.${catatan}` : `✅ Tema *${tema.nama}* udah dikirim.${catatan}`);
+                await balas((tema.hapus ? '✅ Perintah balikin tema ke bawaan udah dikirim.' : `✅ Tema *${tema.nama}* udah dikirim.`)
+                    + `${catatan}\n> cuma kelihatan di WA yang udah punya fitur tema obrolan buat semua orang`);
                 return;
             }
 

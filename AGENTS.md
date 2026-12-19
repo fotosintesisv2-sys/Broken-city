@@ -196,6 +196,11 @@ Ganti tema obrolan (warna bubble) buat semua orang: `protocolMessage` tipe
 `protococktail` 2.1057788672.0 (paket proto Baileys 7); versi lama gak kenal, bot
 bakal bilang ke owner buat `npm i protococktail@2.1057788672.0`. Daftar ID warna
 (`TEMA_WARNA`) diambil dari yang kelihatan jalan di WA, jangan ditambah ID tebakan.
+- **Status (belum kebukti jalan):** server WA nerima kirimannya (`ack server: ok`, bot admin),
+  tapi WA owner cuma punya tema "buat diri sendiri", jadi gak bisa nampilin tema grup.
+  Belum ada contoh pesan tema asli dari WA. Kalau ada anggota yang WA-nya punya pilihan
+  "buat semua orang" dan ganti tema dari HP, bot nyatet formatnya di log `[TEMA] terima`
+  (lengkap sama atribut stanza) — cocokin kiriman `kirimTema` ke situ, jangan nebak.
 
 ### `.mlrank`
 Gambar aslinya milik pihak lain, jadi ada di `assets/ml/` (gitignored), cuma di HP owner.
