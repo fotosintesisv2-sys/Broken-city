@@ -1,7 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
-    "🔧 .setcolor sekarang ngecek jawaban server WA dulu, gak langsung bilang berhasil",
-    "🎨 .setcolor baru: ganti tema/warna bubble chat grup buat semua orang (pilih dari daftar, admin grup)",
+    "🗑 .setcolor dihapus (tema grup cuma kelihatan di WA yang udah punya fiturnya)",
     "📌 .pin sekarang nyari langsung di Pinterest lewat Apify (pakai APIFY_TOKEN yang sama kayak .stt), hasilnya disimpan 6 jam jadi .pin kata yang sama berikutnya instan & gak ngulang gambar",
     "⚡ .stt makin cepat: halaman komentar yang dicari diminta barengan, dan cek web TikTok jalan bareng pencarian letak komentar",
     "⚡ .stt nyari balasan stiker lebih cepat (langsung ke komentar yang balasannya ada stiker), dan link lain dari video yang sama langsung kecari (daftar komentarnya disimpan 10 menit)",
