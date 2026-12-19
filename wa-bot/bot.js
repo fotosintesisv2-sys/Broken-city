@@ -2274,8 +2274,9 @@ async function dlTikTok(url) {
 //  .rch — REAKSI KE POST SALURAN WA (1 reaksi dari akun bot)
 // ============================================================
 // Satu akun WA cuma bisa ngasih 1 reaksi per post saluran, jadi .rch cuma
-// ngasih/ganti reaksi dari akun bot sendiri. Link: whatsapp.com/channel/<kode>[/<id post>].
-// Tanpa id post → post terbaru.
+// ngasih/ganti reaksi dari akun bot sendiri. Link: whatsapp.com/channel/<kode>/<id post>.
+// Id post wajib: ambil post terbaru (newsletterFetchMessages / message_updates)
+// gak pernah dijawab server WA buat akun bot (timeout), jadi gak dipakai.
 const RCH_LINK = /https?:\/\/(?:www\.)?whatsapp\.com\/channel\/([A-Za-z0-9]+)(?:\/(\d+))?/i;
 
 function rchEmojiPertama(teks) {
@@ -2332,19 +2333,6 @@ async function rchKirimReaksi(sock, jid, serverId, emoji) {
         e.kode = ack.attrs.error;
         throw e;
     }
-}
-
-// Cari server_id post terbaru dari balasan newsletterFetchMessages (node mentah).
-function rchPostTerbaru(node) {
-    let maks = null;
-    const jelajah = (n) => {
-        if (!n || typeof n !== 'object') return;
-        const sid = n.tag === 'message' ? Number(n.attrs?.server_id) : NaN;
-        if (Number.isFinite(sid) && (maks === null || sid > maks)) maks = sid;
-        if (Array.isArray(n.content)) n.content.forEach(jelajah);
-    };
-    jelajah(node);
-    return maks;
 }
 
 // ============================================================
@@ -7131,7 +7119,7 @@ const MENU_SECTIONS = [
         ['.ul',              'Upload file, dapet link download'],
         ['.tourl',           'Upload foto/video, dapet link'],
         ['.update',          'Catatan update / fitur baru bot (.update semua)'],
-        ['.rch <link> <emoji>', 'Bot ngasih 1 reaksi ke post saluran WA'],
+        ['.rch <link post> <emoji>', 'Bot ngasih 1 reaksi ke post saluran WA'],
         ['.ping',            'Cek bot nyaut secepet apa'],
         ['.st',              'Status server (RAM, CPU, disk)'],
         ['.rt',              'Udah berapa lama bot nyala'],
@@ -9400,12 +9388,16 @@ async function startBot() {
                 return;
             }
 
-            // .rch <link saluran>[/<id post>] <emoji> — akun bot ngasih 1 reaksi ke post saluran.
+            // .rch <link post saluran> <emoji> — akun bot ngasih 1 reaksi ke post saluran.
             if (lower === '.rch' || lower.startsWith('.rch ')) {
                 const cocok = text.match(RCH_LINK);
                 const emoji = rchEmojiPertama(text.replace(RCH_LINK, ''));
                 if (!cocok || !emoji) {
-                    await balas(caraPakai('.rch <link saluran> <emoji>', 'Contoh: .rch https://whatsapp.com/channel/0029Va.../100 😍\n> tanpa nomor post di akhir link = post terbaru\n> akun bot cuma bisa ngasih 1 reaksi per post'));
+                    await balas(caraPakai('.rch <link post saluran> <emoji>', 'Contoh: .rch https://whatsapp.com/channel/0029Va.../100 😍\n> akun bot cuma bisa ngasih 1 reaksi per post'));
+                    return;
+                }
+                if (!cocok[2]) {
+                    await balas('📎 Itu link salurannya, bukan link post. Pakai link post-nya (ada nomor di akhir, contoh `…/channel/0029Va…/100`): di saluran, tekan lama post-nya → bagikan/salin tautan.');
                     return;
                 }
                 const cdRc = cooldown(senderNum, 'rch', CD.rch);
@@ -9415,9 +9407,8 @@ async function startBot() {
                     if (!meta?.id) { await balas('❌ Salurannya gak ketemu. Cek lagi link-nya.'); return; }
                     const nama = meta.nama || 'saluran itu';
                     console.log(`[rch] saluran ${meta.id}`);
-                    let postId = cocok[2] ? Number(cocok[2]) : rchPostTerbaru(await sock.newsletterFetchMessages(meta.id, 10));
-                    if (!postId) { await balas(`❌ Gak nemu post di *${nama}*. Coba pakai link post-nya langsung (ada nomor di akhir).`); return; }
-                    console.log(`[rch] post #${postId}${cocok[2] ? '' : ' (terbaru)'}, kirim reaksi ${emoji}`);
+                    const postId = Number(cocok[2]);
+                    console.log(`[rch] post #${postId}, kirim reaksi ${emoji}`);
                     try {
                         await rchKirimReaksi(sock, meta.id, postId, emoji);
                     } catch (e) {
