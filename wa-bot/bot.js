@@ -7216,7 +7216,7 @@ function rawMsgPut(msg) {
     const pm = normalizeMessageContent(m)?.protocolMessage;
     if (pm && (pm.type === 34 || pm.chatThemeSetting)) {
         const sa = stanzaAttrCache.get(msg.key.id);
-        console.log(`[TEMA] terima ${msg.key.id} dari ${msg.key.participant || msg.key.remoteJid} fromMe=${!!msg.key.fromMe} | stanza ${sa ? `${sa.type}/${sa.mediatype}` : '-'} | isi: ${Object.keys(m).join(', ')}\n${dumpMsgJson(m).slice(0, 4000)}`);
+        console.log(`[TEMA] terima ${msg.key.id} dari ${msg.key.participant || msg.key.remoteJid} fromMe=${!!msg.key.fromMe} | stanza ${sa ? `${JSON.stringify(sa.attrs)} anak: ${sa.anak.join(' ')}` : '-'} | isi: ${Object.keys(m).join(', ')}\n${dumpMsgJson(m).slice(0, 4000)}`);
     }
     if (parentId || m.associatedChildMessage) {
         console.log(`[ASSOC] pesan ${msg.key.id} → induk ${parentId || '-'} | tipe ${assoc?.associationType ?? '-'} | isi: ${Object.keys(m).join(', ')}`);
@@ -7246,6 +7246,9 @@ function stanzaAttrPut(node) {
     stanzaAttrCache.set(id, {
         type: node.attrs.type,
         mediatype: [...new Set(encs.map(e => e.attrs?.mediatype).filter(Boolean))].join(',') || '-',
+        // atribut stanza + tag anak (tanpa isi) — dipakai log [TEMA] buat nyocokin format asli
+        attrs: node.attrs,
+        anak: Array.isArray(node.content) ? node.content.map(c => c?.attrs ? `${c.tag}${JSON.stringify(c.attrs)}` : c?.tag).filter(Boolean) : [],
     });
     if (stanzaAttrCache.size > RAW_MSG_MAX) stanzaAttrCache.delete(stanzaAttrCache.keys().next().value);
     // View-once yang isinya ditahan server WA: stanza cuma bawa <unavailable type="view_once…">
