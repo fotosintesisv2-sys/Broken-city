@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "🔧 .rch gak nyangkut \"servernya gak nyaut\" lagi (format reaksi saluran disamain sama WA)",
     "🔧 .rch gak error \"is not valid JSON\" lagi pas nyari salurannya",
     "💬 .rch <link saluran> <emoji>: bot ngasih 1 reaksi ke post saluran WA (tanpa nomor post = post terbaru)",
     "🗑 .setcolor dihapus (tema grup cuma kelihatan di WA yang udah punya fiturnya)",

@@ -24,6 +24,7 @@ const {
     S_WHATSAPP_NET,
     QueryIds,
     XWAPaths,
+    generateMessageIDV2,            // .rch — id stanza reaksi saluran
 } = require('baileys');
 const { sendButtons } = require('malvin-btns'); // tombol interaktif — core 'baileys' gak support ini native
 const { Boom }  = require('@hapi/boom');
@@ -2313,6 +2314,24 @@ async function rchMetaSaluran(sock, kode) {
     console.log(`[rch] balasan metadata bukan JSON (${buf.length} byte): ${buf.subarray(0, 400).toString('hex')}`);
     const id = buf.toString('latin1').match(/(120363\d{6,})(?:@newsletter)?/);
     return id ? { id: `${id[1]}@newsletter`, nama: null } : null;
+}
+
+// Kirim reaksi ke post saluran. Pengganti sock.newsletterReactMessage di Baileys
+// 7.1.1 yang ngasih id model IQ (generateMessageTag) → server WA gak pernah jawab
+// ("Timed out waiting for response to query ..."). Baileys terbaru udah benerin:
+// id stanza harus id pesan (generateMessageIDV2), dan penolakan dikasih lewat
+// atribut error di <ack>. Ini nyalin perbaikan itu.
+async function rchKirimReaksi(sock, jid, serverId, emoji) {
+    const ack = await sock.query({
+        tag: 'message',
+        attrs: { to: jid, type: 'reaction', server_id: String(serverId), id: generateMessageIDV2(sock.user?.id) },
+        content: [{ tag: 'reaction', attrs: { code: emoji } }],
+    }, 20000);
+    if (ack?.attrs?.error) {
+        const e = new Error(`server WA nolak reaksinya (kode ${ack.attrs.error})`);
+        e.kode = ack.attrs.error;
+        throw e;
+    }
 }
 
 // Cari server_id post terbaru dari balasan newsletterFetchMessages (node mentah).
@@ -9395,17 +9414,19 @@ async function startBot() {
                     const meta = await rchMetaSaluran(sock, cocok[1]);
                     if (!meta?.id) { await balas('❌ Salurannya gak ketemu. Cek lagi link-nya.'); return; }
                     const nama = meta.nama || 'saluran itu';
+                    console.log(`[rch] saluran ${meta.id}`);
                     let postId = cocok[2] ? Number(cocok[2]) : rchPostTerbaru(await sock.newsletterFetchMessages(meta.id, 10));
                     if (!postId) { await balas(`❌ Gak nemu post di *${nama}*. Coba pakai link post-nya langsung (ada nomor di akhir).`); return; }
+                    console.log(`[rch] post #${postId}${cocok[2] ? '' : ' (terbaru)'}, kirim reaksi ${emoji}`);
                     try {
-                        await sock.newsletterReactMessage(meta.id, String(postId), emoji);
+                        await rchKirimReaksi(sock, meta.id, postId, emoji);
                     } catch (e) {
                         // Bisa jadi harus ngikutin salurannya dulu → ikutin, terus coba sekali lagi.
                         console.warn(`[rch] reaksi pertama gagal (${e.message}), coba ikutin saluran dulu`);
                         // Balasan follow juga lewat JSON.parse Baileys; kalau cuma itu yang
                         // error (SyntaxError), follow-nya bisa jadi udah masuk → lanjut coba.
                         await sock.newsletterFollow(meta.id).catch(e2 => { if (!(e2 instanceof SyntaxError)) throw e2; });
-                        await sock.newsletterReactMessage(meta.id, String(postId), emoji);
+                        await rchKirimReaksi(sock, meta.id, postId, emoji);
                         await balas(`ℹ️ Bot ngikutin *${nama}* dulu biar bisa ngasih reaksi.`);
                     }
                     await balas(`✅ Reaksi ${emoji} udah dikasih ke post #${postId} di *${nama}*.\n> 1 reaksi dari akun bot (WA cuma ngizinin 1 per akun)`);
