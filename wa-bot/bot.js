@@ -4152,7 +4152,13 @@ async function kirimTema(sock, jid, colorSchemeId) {
     const m = generateWAMessageFromContent(jid, {
         protocolMessage: { type: proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING, chatThemeSetting },
     }, { userJid: sock.user.id });
+    // Ack server dipasang SEBELUM kirim biar gak kelewat. relayMessage() gak nunggu
+    // ack, jadi tanpa ini kita gak tahu server nerima atau nolak.
+    const ack = waitServerAck(sock, m.key.id, 10000);
     await sock.relayMessage(jid, m.message, { messageId: m.key.id });
+    const hasil = await ack;
+    console.log(`[TEMA] kirim ${m.key.id} ke ${jid} | ${colorSchemeId || 'hapus'} | ack server: ${hasil.ok === true ? 'ok' : hasil.ok === false ? `DITOLAK (${hasil.error})` : 'gak ada'}`);
+    return hasil;
 }
 
 // ============================================================
@@ -7204,6 +7210,14 @@ function rawMsgPut(msg) {
     const assoc = m.messageContextInfo?.messageAssociation
                || Object.values(m).find(v => v && typeof v === 'object' && v.messageContextInfo?.messageAssociation)?.messageContextInfo?.messageAssociation;
     const parentId = assoc?.parentMessageKey?.id;
+    // Tema obrolan (CHAT_THEME_SETTING, tipe 34) — catat lengkap, termasuk yang
+    // diganti orang langsung dari HP, biar formatnya bisa dicocokin sama kiriman
+    // .setcolor. Cari di log: [TEMA]
+    const pm = normalizeMessageContent(m)?.protocolMessage;
+    if (pm && (pm.type === 34 || pm.chatThemeSetting)) {
+        const sa = stanzaAttrCache.get(msg.key.id);
+        console.log(`[TEMA] terima ${msg.key.id} dari ${msg.key.participant || msg.key.remoteJid} fromMe=${!!msg.key.fromMe} | stanza ${sa ? `${sa.type}/${sa.mediatype}` : '-'} | isi: ${Object.keys(m).join(', ')}\n${dumpMsgJson(m).slice(0, 4000)}`);
+    }
     if (parentId || m.associatedChildMessage) {
         console.log(`[ASSOC] pesan ${msg.key.id} → induk ${parentId || '-'} | tipe ${assoc?.associationType ?? '-'} | isi: ${Object.keys(m).join(', ')}`);
     }
@@ -7866,12 +7880,15 @@ async function startBot() {
                 }
                 const tema = cariTema(arg);
                 if (!tema) { await balas(`❌ Tema "${arg}" gak ada. Ketik \`.setcolor\` buat lihat daftarnya.`); return; }
+                let ack;
                 try {
-                    await kirimTema(sock, jidChat, tema.hapus ? null : tema.id);
+                    ack = await kirimTema(sock, jidChat, tema.hapus ? null : tema.id);
                 } catch (e) { await balas(gagal(e, 'ganti temanya')); return; }
+                if (ack.ok === false) { await balas(`❌ Server WA nolak perubahan temanya (kode ${ack.error}).`); return; }
+                // Server nerima ≠ pasti diterapin HP orang, jadi bilangnya "dikirim".
                 const catatan = isGroup && await botAdminDi(sock, jidChat) === false
                     ? '\n> kalau warnanya gak berubah, jadiin bot admin dulu' : '';
-                await balas(tema.hapus ? `✅ Tema obrolan dibalikin ke bawaan.${catatan}` : `✅ Warna *${tema.nama}* berhasil diterapkan.${catatan}`);
+                await balas(tema.hapus ? `✅ Perintah balikin tema ke bawaan udah dikirim.${catatan}` : `✅ Tema *${tema.nama}* udah dikirim.${catatan}`);
                 return;
             }
 

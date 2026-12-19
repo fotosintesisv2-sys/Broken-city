@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "🔧 .setcolor sekarang ngecek jawaban server WA dulu, gak langsung bilang berhasil",
     "🎨 .setcolor baru: ganti tema/warna bubble chat grup buat semua orang (pilih dari daftar, admin grup)",
     "📌 .pin sekarang nyari langsung di Pinterest lewat Apify (pakai APIFY_TOKEN yang sama kayak .stt), hasilnya disimpan 6 jam jadi .pin kata yang sama berikutnya instan & gak ngulang gambar",
     "⚡ .stt makin cepat: halaman komentar yang dicari diminta barengan, dan cek web TikTok jalan bareng pencarian letak komentar",
