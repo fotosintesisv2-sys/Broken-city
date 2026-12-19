@@ -122,7 +122,8 @@ const CFG = {
 const dbg = (...a) => { if (CFG.DEBUG) console.log(...a); };
 
 {
-    const kosong = ['GROQ_KEY', 'RAPIDAPI_KEY', 'SERPAPI_KEY', 'GIPHY_KEY'].filter(k => !CFG[k]);
+    const kosong = ['GROQ_KEY', 'RAPIDAPI_KEY', 'GIPHY_KEY'].filter(k => !CFG[k]);
+    if (!CFG.APIFY_TOKEN && !CFG.SERPAPI_KEY) kosong.push('APIFY_TOKEN/SERPAPI_KEY (.pin)');
     if (!CFG.POOF_KEY && !CFG.BGCLEAR_KEY && !CFG.REMOVEBG_KEY) kosong.push('POOF_KEY/BGCLEAR_KEY (.rb)');
     if (kosong.length) console.log(`⚠️ [ENV] Key belum diisi di .env: ${kosong.join(', ')} — fitur yang butuh key ini bakal gagal.`);
 }
@@ -2262,6 +2263,54 @@ async function dlTikTok(url) {
     const v = await axios.get(data.hdplay || data.play, { responseType: 'arraybuffer', timeout: 60000 });
     fs.writeFileSync(p, v.data);
     return { type: 'video', path: p, title: data.title || '' };
+}
+
+// ============================================================
+//  .pin — CARI GAMBAR PINTEREST LEWAT APIFY
+// ============================================================
+// Actor "thescrappa~pinterest-search-scraper" (bayar per hasil: ±$0.000375/pin
+// + $0.00005 sekali jalan, dipotong dari kredit Apify yang sama dengan .stt).
+// Hasil per kata kunci disimpan sebentar; tiap .pin ngambil 1 gambar dari
+// simpanan itu (yang udah dikirim gak diulang), jadi request baru cuma
+// kalau simpanannya habis/kedaluwarsa.
+const PIN_ACTOR    = 'thescrappa~pinterest-search-scraper';
+const PIN_JUMLAH   = 20;               // pin yang diminta per request
+const PIN_SIMPAN_MS = 6 * 3600 * 1000;  // hasil per kata kunci disimpan segini lama
+const PIN_SIMPAN_MAKS = 50;            // maks kata kunci yang disimpan
+const _pinSimpan = new Map();          // kata kunci → { t, sisa: [{ url, judul }] }
+
+async function pinCariApify(kw) {
+    const kunci = kw.toLowerCase();
+    let s = _pinSimpan.get(kunci);
+    if (!s || !s.sisa.length || Date.now() - s.t > PIN_SIMPAN_MS) {
+        let r;
+        try {
+            r = await axios.post(`https://api.apify.com/v2/acts/${PIN_ACTOR}/run-sync-get-dataset-items?timeout=60`,
+                { queries: [kw], limit: PIN_JUMLAH }, {
+                    headers: { Authorization: `Bearer ${CFG.APIFY_TOKEN}`, 'Content-Type': 'application/json' },
+                    timeout: 90000,
+                });
+        } catch (e) {
+            const st = e.response?.status;
+            if (st === 401) throw new Error('APIFY_TOKEN ditolak Apify (salah atau udah dihapus)');
+            if (st === 402 || st === 403) throw new Error('kredit Apify-nya abis atau akunnya dibatasi');
+            throw e;
+        }
+        const sisa = [];
+        for (const it of Array.isArray(r.data) ? r.data : []) {
+            if (!it || it.is_video) continue;
+            // orig kadang .webp (WA gak selalu bisa nampilin) → pakai 736x yang selalu .jpg
+            const orig = it.images?.orig?.url || it.image_url || '';
+            const url = /\.(jpe?g|png)(\?|$)/i.test(orig) ? orig : (it.images?.['736x']?.url || orig);
+            if (url) sisa.push({ url, judul: it.title || it.grid_title || '' });
+        }
+        s = { t: Date.now(), sisa };
+        _pinSimpan.delete(kunci);
+        _pinSimpan.set(kunci, s);
+        while (_pinSimpan.size > PIN_SIMPAN_MAKS) _pinSimpan.delete(_pinSimpan.keys().next().value);
+    }
+    if (!s.sisa.length) return null;
+    return s.sisa.splice(Math.floor(Math.random() * s.sisa.length), 1)[0];
 }
 
 // ============================================================
@@ -9267,17 +9316,33 @@ async function startBot() {
                 return;
             }
 
-            // .pin [keyword] — cari gambar random dari Pinterest lewat SerpApi.
-            // Pakai engine=google_images (BUKAN engine=google biasa — field
+            // .pin [keyword] — cari gambar random dari Pinterest. Kalau APIFY_TOKEN ada,
+            // pakai pencarian Pinterest lewat Apify (pinCariApify). Kalau gak ada, pakai
+            // SerpApi: engine=google_images (BUKAN engine=google biasa — field
             // "images_results" cuma ada di engine google_images, sesuai dokumentasi
             // resmi serpapi.com/google-images-api), query ditambah "site:pinterest.com"
             // biar hasilnya cuma dari Pinterest. 1 hasil dipilih random tiap kali dipanggil.
             if (lower.startsWith('.pin ')) {
                 const kw = text.slice(5).trim();
                 if (!kw) { await balas('💡 *Cara pakai:* `.pin <kata kunci>`\nContoh: .pin gundam'); return; }
-                if (!CFG.SERPAPI_KEY) { await balas('🔑 Fitur ini butuh SERPAPI_KEY di .env, dan sekarang belum diisi.'); return; }
+                if (!CFG.APIFY_TOKEN && !CFG.SERPAPI_KEY) { await balas('🔑 Fitur ini butuh APIFY_TOKEN (atau SERPAPI_KEY) di .env, dan sekarang belum diisi.'); return; }
 
                 await balas(`🔎 Nyariin *${kw}* di Pinterest...`);
+                if (CFG.APIFY_TOKEN) {
+                    try {
+                        const pin = await pinCariApify(kw);
+                        if (!pin) { await balas(`🤷 Gak nemu gambar Pinterest buat "${kw}". Coba kata kunci lain.`); return; }
+                        const imgRes = await axios.get(pin.url, { responseType: 'arraybuffer', timeout: 25000 });
+                        const buf = Buffer.from(imgRes.data);
+                        if (buf.length < 1000) throw new Error('gambar yang kedownload kosong');
+                        const p = tmp('jpg');
+                        fs.writeFileSync(p, buf);
+                        await kirimGambar(p, `📌 ${pin.judul ? pin.judul.slice(0, 150) : kw}\n> dari Pinterest · .pin ${kw} lagi buat yang lain`);
+                    } catch (e) {
+                        await balas(gagal(e));
+                    }
+                    return;
+                }
                 try {
                     const r = await axios.get('https://serpapi.com/search.json', {
                         params: {

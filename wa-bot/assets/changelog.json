@@ -1,5 +1,6 @@
 [
   { "tgl": "2026-12-18", "isi": [
+    "📌 .pin sekarang nyari langsung di Pinterest lewat Apify (pakai APIFY_TOKEN yang sama kayak .stt), hasilnya disimpan 6 jam jadi .pin kata yang sama berikutnya instan & gak ngulang gambar",
     "⚡ .stt makin cepat: halaman komentar yang dicari diminta barengan, dan cek web TikTok jalan bareng pencarian letak komentar",
     "⚡ .stt nyari balasan stiker lebih cepat (langsung ke komentar yang balasannya ada stiker), dan link lain dari video yang sama langsung kecari (daftar komentarnya disimpan 10 menit)",
     "🔧 .stt lebih jitu & hemat: letak komentar dicari gratis dulu (komentar utama atau balasan yang mana), kredit Apify cuma kepake di letak itu. Komentar yang dilipat/disembunyiin TikTok sekarang langsung dikasih tau tanpa makan kredit",
