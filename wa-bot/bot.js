@@ -81,6 +81,8 @@ const CFG = {
     SOCIALKIT_KEY: env('SOCIALKIT_KEY'),
     // .stt — ScrapTik di Apify (apify.com → Settings → API & Integrations)
     APIFY_TOKEN:  env('APIFY_TOKEN'),
+    // Jatah .stt per orang per hari (owner bebas). Kosong = 7, 0 = tanpa batas.
+    STT_DAILY_LIMIT: env('STT_DAILY_LIMIT') === '' ? 7 : Math.max(0, parseInt(env('STT_DAILY_LIMIT'), 10) || 0),
     // SerpApi (serpapi.com) — dipakai buat .pin (cari gambar random dari Pinterest)
     SERPAPI_KEY:  env('SERPAPI_KEY'),
     // remove.bg (lama, pindah ke Canva 1 Des 2026) — dipakai paling akhir di .rb
@@ -2273,9 +2275,19 @@ async function dlTikTok(url) {
 // bayar per request, butuh APIFY_TOKEN). Datanya JSON mentah TikTok:
 //   stiker → cmt_sticker_struct.animated_url / static_url (webp, sering animasi)
 //   foto   → image_list[].origin_url
+// Biar hemat kredit Apify, urutannya: hasil yang udah pernah dibikin (disimpan
+// di data/stt-cache) → komentar yang udah kebaca sebelumnya (memori, beberapa
+// jam) → daftar komentar web TikTok (gratis, sebagian komentar stiker ikut) →
+// baru ScrapTik. Balasan web gratis gak dipakai: balasan stiker juga disembunyiin.
 const STT_ACTOR = 'scraptik~tiktok-comments-scraper-api';
 const STT_HAL_MAKS = 6;        // halaman komentar utama (50/halaman) yang dicari
-const STT_INDUK_MAKS = 5;      // komentar yang balasannya ikut dicari kalau belum ketemu
+const STT_INDUK_MAKS = 3;      // komentar yang balasannya ikut dicari kalau belum ketemu
+const STT_UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const STT_CACHE_DIR = path.join(__dirname, 'data', 'stt-cache');
+const STT_CACHE_MAKS = 150;    // jumlah stiker jadi yang disimpan (yang paling lama dibuang)
+const STT_INGAT_MS = 6 * 3600 * 1000;
+const STT_INGAT_MAKS = 3000;
+const STT_JATAH_FILE = path.join(__dirname, 'data', 'stt-jatah.json');
 const STT_GAMBAR_MAKS = 10 * 1024 * 1024;
 const STT_UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36';
 
@@ -2323,15 +2335,63 @@ async function sttScraptik(input) {
     return d;
 }
 
-// Cari komentar `cid` di video `vid`: komentar utama dulu, lalu balasan dari
-// beberapa komentar yang punya balasan. onCariBalasan dipanggil sekali kalau
-// pencarian lanjut ke balasan (biar user tahu kenapa lama).
+// Komentar yang udah pernah kebaca (cid → { c, t }), biar link lain dari video
+// yang sama gak perlu request ScrapTik lagi. Disimpan versi ringkasnya aja.
+const _sttIngat = new Map();
+function sttIngat(list) {
+    const now = Date.now();
+    for (const c of list || []) {
+        if (!c?.cid) continue;
+        _sttIngat.delete(c.cid);
+        _sttIngat.set(c.cid, { t: now, c: { cid: c.cid, text: c.text, cmt_sticker_struct: c.cmt_sticker_struct, image_list: c.image_list,
+            user: { nickname: c.user?.nickname, unique_id: c.user?.unique_id } } });
+    }
+    for (const [k, v] of _sttIngat) {
+        if (_sttIngat.size <= STT_INGAT_MAKS && now - v.t < STT_INGAT_MS) break;
+        _sttIngat.delete(k);
+    }
+}
+function sttDariIngatan(cid) {
+    const v = _sttIngat.get(cid);
+    return v && Date.now() - v.t < STT_INGAT_MS ? v.c : null;
+}
+
+// Daftar komentar utama dari web TikTok (gratis, tanpa login). Isinya cuma
+// sebagian, jadi gak ketemu di sini bukan berarti komentarnya gak ada.
+async function sttCariGratis(vid, cid) {
+    let cursor = 0;
+    for (let hal = 0; hal < STT_HAL_MAKS; hal++) {
+        const r = await axios.get(`https://www.tiktok.com/api/comment/list/?aid=1988&aweme_id=${vid}&count=50&cursor=${cursor}`, {
+            timeout: 20000, responseType: 'text', transformResponse: (x) => x,
+            headers: { 'User-Agent': STT_UA_WEB, Referer: 'https://www.tiktok.com/' } });
+        if (!r.data) return null;   // TikTok kadang balas kosong
+        const d = JSON.parse(r.data);
+        sttIngat(d.comments);
+        const hit = (d.comments || []).find(c => c.cid === cid);
+        if (hit) return hit;
+        if (!d.has_more || d.cursor === undefined || d.cursor === cursor) return null;
+        cursor = d.cursor;
+    }
+    return null;
+}
+
+// Cari komentar `cid` di video `vid`: yang udah kebaca sebelumnya, web gratis,
+// lalu ScrapTik (komentar utama, terus balasan dari beberapa komentar yang
+// paling banyak balasannya). onCariBalasan dipanggil sekali kalau pencarian
+// lanjut ke balasan (biar user tahu kenapa lama).
 async function sttCariKomentar(vid, cid, onCariBalasan) {
+    const lama = sttDariIngatan(cid);
+    if (lama) return lama;
+    try {
+        const c = await sttCariGratis(vid, cid);
+        if (c) return c;
+    } catch (e) { console.warn('[stt] daftar komentar web gagal, lanjut ScrapTik:', e.message); }
     const induk = [];
     let cursor = 0;
     for (let hal = 0; hal < STT_HAL_MAKS; hal++) {
         // listComments_cursor: 0 bikin ScrapTik balas kosong, jadi cuma dikirim mulai halaman 2.
         const d = await sttScraptik({ listComments_awemeId: vid, listComments_count: 50, ...(cursor ? { listComments_cursor: cursor } : {}) });
+        sttIngat(d.comments);
         for (const c of d.comments || []) {
             if (c.cid === cid) return c;
             if (c.reply_comment_total > 0) induk.push(c);
@@ -2345,6 +2405,7 @@ async function sttCariKomentar(vid, cid, onCariBalasan) {
         let rc = 0;
         for (let hal = 0; hal < 2; hal++) {
             const d = await sttScraptik({ commentReplies_commentId: p.cid, commentReplies_awemeId: vid, commentReplies_count: 50, ...(rc ? { commentReplies_cursor: rc } : {}) });
+            sttIngat(d.comments);
             const hit = (d.comments || []).find(c => c.cid === cid);
             if (hit) return hit;
             if (!d.has_more || d.cursor === undefined || d.cursor === rc) break;
@@ -2487,9 +2548,43 @@ async function sttJadiSticker(buf) {
     }
 }
 
+// Stiker jadi per ID komentar, biar link yang sama gak diproses & dibayar ulang.
+const sttCachePath = (cid) => path.join(STT_CACHE_DIR, `${String(cid).replace(/\D/g, '')}.webp`);
+function sttSimpanCache(cid, file) {
+    try {
+        fs.mkdirSync(STT_CACHE_DIR, { recursive: true });
+        fs.copyFileSync(file, sttCachePath(cid));
+        const isi = fs.readdirSync(STT_CACHE_DIR).filter(f => f.endsWith('.webp'))
+            .map(f => ({ f, t: fs.statSync(path.join(STT_CACHE_DIR, f)).mtimeMs })).sort((a, b) => a.t - b.t);
+        for (const x of isi.slice(0, Math.max(0, isi.length - STT_CACHE_MAKS))) clean(path.join(STT_CACHE_DIR, x.f));
+    } catch (e) { console.warn('[stt] gagal simpan cache:', e.message); }
+}
+
+// Jatah .stt per orang per hari. Disimpan di file biar gak ke-reset pas bot restart.
+let _sttJatah = { hari: '', n: {} };
+try { if (fs.existsSync(STT_JATAH_FILE)) _sttJatah = { hari: '', n: {}, ...JSON.parse(fs.readFileSync(STT_JATAH_FILE, 'utf8')) }; }
+catch (e) { console.warn('[stt] data/stt-jatah.json rusak, mulai dari kosong:', e.message); }
+function sttTerpakai(userId) {
+    const hari = new Date().toDateString();
+    if (_sttJatah.hari !== hari) _sttJatah = { hari, n: {} };
+    return _sttJatah.n[userId] || 0;
+}
+function sttPakaiJatah(userId) {
+    const n = sttTerpakai(userId) + 1;
+    _sttJatah.n[userId] = n;
+    tulisData(STT_JATAH_FILE, _sttJatah);
+    return n;
+}
+
 // Link komentar TikTok → { path webp siap kirim, jenis, animasi, nama }.
 async function stikerDariKomentarTikTok(link, onCariBalasan) {
     const { vid, cid } = await sttUraiLink(link);
+    if (fs.existsSync(sttCachePath(cid))) {
+        const out = tmp('webp');
+        fs.copyFileSync(sttCachePath(cid), out);
+        try { fs.utimesSync(sttCachePath(cid), new Date(), new Date()); } catch {}
+        return { path: out, dariCache: true };
+    }
     const c = await sttCariKomentar(vid, cid, onCariBalasan);
     if (!c) throw new SttError('Komentarnya gak ketemu. Mungkin udah dihapus, atau balasan yang nyelip terlalu dalam.');
     const media = sttMediaKomentar(c);
@@ -2506,6 +2601,7 @@ async function stikerDariKomentarTikTok(link, onCariBalasan) {
         });
         fs.writeFileSync(st.path, ex);
     } catch (e) { console.warn('[stt] info pack gak ketempel:', e.message); }
+    sttSimpanCache(cid, st.path);
     return { ...st, jenis: media.jenis, nama };
 }
 
@@ -6461,7 +6557,7 @@ const CD = {
     yta:         10,  // audio YouTube — terpisah dari cooldown video
     tt:          10,
     tta:         10,  // audio TikTok — terpisah dari cooldown video
-    stt:         15,  // .stt — tiap pencarian = request ScrapTik berbayar (Apify)
+    stt:         15,  // .stt — bisa makan request ScrapTik berbayar (Apify)
     game:        15,  // kirim kartu game HTML
     play:        10,  // preview 60 detik — lebih ringan
     playfull:    15,  // download full + render card video — lebih berat
@@ -6654,7 +6750,7 @@ const MENU_SECTIONS = [
         ['.brat <teks>',     'Sticker teks gaya "brat"'],
         ['.smeme <atas>|<bawah>', 'Sticker meme dari foto/sticker (emoji bisa)'],
         ['.stickerly <kata>','Cari sticker online'],
-        ['.stt <link>',      'Stiker/foto dari komentar TikTok jadi sticker (pakai link komentar)'],
+        ['.stt <link>',      'Stiker/foto dari komentar TikTok jadi sticker (link komentar, 7x/hari)'],
         ['.addrstik <nama>', 'Simpen sticker buat reaksi (reply sticker-nya)'],
         ['.react <nama> [n]','Tempel sticker jadi reaksi di pesan (reply pesannya, maks 20)'],
         ['.reactlibrary',    'Liat semua sticker reaksi yang kesimpen'],
@@ -8681,12 +8777,18 @@ async function startBot() {
                 if (!url) { await balas('💡 *Cara pakai:* `.stt <link komentar TikTok>`\n> Di TikTok: tekan lama komentarnya → Bagikan → Salin tautan'); return; }
                 if (!isValidUrl(url)) { await balas('❌ Itu bukan link. Link harus diawali http:// atau https://'); return; }
                 if (!CFG.APIFY_TOKEN) { await balas('🔑 Fitur ini butuh APIFY_TOKEN di .env (akun gratis di apify.com → Settings → API & Integrations).'); return; }
+                const limit = isOwner ? 0 : CFG.STT_DAILY_LIMIT;
+                const dipakai = sttTerpakai(senderNum);
+                if (limit && dipakai >= limit) { await balas(`⌛ Jatah .stt kamu hari ini udah habis (${dipakai}/${limit}). Besok lagi ya.`); return; }
                 const cd = cooldown(senderNum, 'stt', CD.stt);
                 if (cd) { await balas(tunggu(cd)); return; }
                 await balas(pick(['⏳ Lagi ambil stikernya dari komentar TikTok...', '⏳ Bentar, lagi nyari komentarnya di TikTok...']));
                 try {
                     const r = await stikerDariKomentarTikTok(url, () => balas('🔎 Belum ketemu di komentar utama, lagi nyari di balasan...'));
                     await kirimSticker(r.path);
+                    // Jatah cuma kepotong kalau stikernya beneran kekirim.
+                    const n = sttPakaiJatah(senderNum);
+                    if (limit) await balas(`🎟 Jatah .stt hari ini: ${n}/${limit}${n >= limit ? ' (udah habis, besok lagi ya)' : ` · sisa ${limit - n}x`}`);
                 } catch (e) {
                     if (e instanceof SttError) await balas(`❌ ${e.message}`);
                     else await balas(gagal(e, 'ambil stiker TikTok'));
