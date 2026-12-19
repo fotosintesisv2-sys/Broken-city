@@ -2278,10 +2278,13 @@ async function dlTikTok(url) {
 // Biar hemat kredit Apify, urutannya: hasil yang udah pernah dibikin (disimpan
 // di data/stt-cache) → komentar yang udah kebaca sebelumnya (memori, beberapa
 // jam) → daftar komentar web TikTok (gratis, sebagian komentar stiker ikut) →
-// baru ScrapTik. Balasan web gratis gak dipakai: balasan stiker juga disembunyiin.
+// letak komentarnya dicari lewat tikwm (gratis) → ScrapTik cuma di letak itu.
+// Balasan web gratis gak dipakai: balasan stiker juga disembunyiin.
 const STT_ACTOR = 'scraptik~tiktok-comments-scraper-api';
 const STT_HAL_MAKS = 6;        // halaman komentar utama (50/halaman) yang dicari
 const STT_INDUK_MAKS = 3;      // komentar yang balasannya ikut dicari kalau belum ketemu
+const STT_TIKWM_HAL_MAKS = 10;     // halaman komentar utama tikwm (gratis) buat nyari letak
+const STT_TIKWM_INDUK_MAKS = 30;   // komentar yang daftar balasannya dicek di tikwm (±1 dtk/komentar)
 const STT_UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const STT_CACHE_DIR = path.join(__dirname, 'data', 'stt-cache');
 const STT_CACHE_MAKS = 150;    // jumlah stiker jadi yang disimpan (yang paling lama dibuang)
@@ -2375,42 +2378,104 @@ async function sttCariGratis(vid, cid) {
     return null;
 }
 
-// Cari komentar `cid` di video `vid`: yang udah kebaca sebelumnya, web gratis,
-// lalu ScrapTik (komentar utama, terus balasan dari beberapa komentar yang
-// paling banyak balasannya). onCariBalasan dipanggil sekali kalau pencarian
-// lanjut ke balasan (biar user tahu kenapa lama).
+// tikwm (gratis, maks 1 request/detik) ngelihat SEMUA komentar & balasan yang
+// dikasih TikTok, termasuk yang isinya stiker — cuma data stikernya dibuang.
+// Jadi dipakai buat nyari LETAK komentarnya dulu (komentar utama, atau balasan
+// dari komentar yang mana), biar ScrapTik cukup dipanggil di halaman yang pas.
+let _sttTikwmTerakhir = 0;
+async function sttTikwm(jalur, params) {
+    const tunggu = _sttTikwmTerakhir + 1100 - Date.now();
+    if (tunggu > 0) await new Promise(r => setTimeout(r, tunggu));
+    _sttTikwmTerakhir = Date.now();
+    const r = await axios.get(`https://www.tikwm.com/api/${jalur}`, { params, timeout: 20000, headers: { 'User-Agent': STT_UA } });
+    if (r.data?.code !== 0 || !r.data?.data) throw new Error(`tikwm: ${r.data?.msg || 'balasan kosong'}`);
+    return r.data.data;
+}
+// Return { letak: 'utama' } | { letak: 'balasan', induk } | null (gak ada di
+// mana pun, mis. komentar yang dilipat/disembunyiin TikTok atau udah dihapus).
+async function sttCariLetak(vid, cid, onCariBalasan) {
+    const induk = [];
+    let cursor = 0;
+    for (let hal = 0; hal < STT_TIKWM_HAL_MAKS; hal++) {
+        const d = await sttTikwm('comment/list/', { url: `https://www.tiktok.com/@_/video/${vid}`, count: 50, cursor });
+        for (const c of d.comments || []) {
+            if (c.id === cid) return { letak: 'utama' };
+            if (c.reply_total > 0) induk.push(c);
+        }
+        if (!d.hasMore || d.cursor === undefined || d.cursor === cursor) break;
+        cursor = d.cursor;
+    }
+    if (induk.length && onCariBalasan) await onCariBalasan();
+    induk.sort((a, b) => b.reply_total - a.reply_total);
+    for (const p of induk.slice(0, STT_TIKWM_INDUK_MAKS)) {
+        let rc = 0;
+        for (let hal = 0; hal < 3; hal++) {
+            const d = await sttTikwm('comment/reply', { video_id: vid, comment_id: p.id, count: 50, cursor: rc });
+            if ((d.comments || []).some(c => c.id === cid)) return { letak: 'balasan', induk: p.id };
+            if (!d.hasMore || d.cursor === undefined || d.cursor === rc) break;
+            rc = d.cursor;
+        }
+    }
+    return null;
+}
+
+// ScrapTik: halaman komentar utama (dari awal) sampai `cid` ketemu.
+async function sttScraptikUtama(vid, cid, maks = STT_HAL_MAKS) {
+    const induk = [];
+    let cursor = 0;
+    for (let hal = 0; hal < maks; hal++) {
+        // listComments_cursor: 0 bikin ScrapTik balas kosong, jadi cuma dikirim mulai halaman 2.
+        const d = await sttScraptik({ listComments_awemeId: vid, listComments_count: 50, ...(cursor ? { listComments_cursor: cursor } : {}) });
+        sttIngat(d.comments);
+        for (const c of d.comments || []) {
+            if (c.cid === cid) return { hit: c, induk };
+            if (c.reply_comment_total > 0) induk.push(c.cid);
+        }
+        if (!d.has_more || d.cursor === undefined || d.cursor === cursor) break;
+        cursor = d.cursor;
+    }
+    return { hit: null, induk };
+}
+// ScrapTik: balasan dari satu komentar sampai `cid` ketemu.
+async function sttScraptikBalasan(vid, induk, cid, maks = 3) {
+    let rc = 0;
+    for (let hal = 0; hal < maks; hal++) {
+        const d = await sttScraptik({ commentReplies_commentId: induk, commentReplies_awemeId: vid, commentReplies_count: 50, ...(rc ? { commentReplies_cursor: rc } : {}) });
+        sttIngat(d.comments);
+        const hit = (d.comments || []).find(c => c.cid === cid);
+        if (hit) return hit;
+        if (!d.has_more || d.cursor === undefined || d.cursor === rc) break;
+        rc = d.cursor;
+    }
+    return null;
+}
+
+// Cari komentar `cid` di video `vid`, dari yang gratis dulu: yang udah kebaca
+// sebelumnya → web TikTok → letaknya lewat tikwm, baru ScrapTik di letak itu.
+// Kalau tikwm lagi error, cadangannya ScrapTik nyari sendiri (lebih boros).
+// onCariBalasan dipanggil sekali kalau pencarian lanjut ke balasan.
 async function sttCariKomentar(vid, cid, onCariBalasan) {
     const lama = sttDariIngatan(cid);
     if (lama) return lama;
     try {
         const c = await sttCariGratis(vid, cid);
         if (c) return c;
-    } catch (e) { console.warn('[stt] daftar komentar web gagal, lanjut ScrapTik:', e.message); }
-    const induk = [];
-    let cursor = 0;
-    for (let hal = 0; hal < STT_HAL_MAKS; hal++) {
-        // listComments_cursor: 0 bikin ScrapTik balas kosong, jadi cuma dikirim mulai halaman 2.
-        const d = await sttScraptik({ listComments_awemeId: vid, listComments_count: 50, ...(cursor ? { listComments_cursor: cursor } : {}) });
-        sttIngat(d.comments);
-        for (const c of d.comments || []) {
-            if (c.cid === cid) return c;
-            if (c.reply_comment_total > 0) induk.push(c);
-        }
-        if (!d.has_more || d.cursor === undefined || d.cursor === cursor) break;
-        cursor = d.cursor;
+    } catch (e) { console.warn('[stt] daftar komentar web gagal, lanjut tikwm:', e.message); }
+    let letak;
+    try { letak = await sttCariLetak(vid, cid, onCariBalasan); }
+    catch (e) { console.warn('[stt] tikwm gagal, ScrapTik nyari sendiri:', e.message); letak = undefined; }
+    if (letak === null) {
+        throw new SttError('Komentarnya gak ketemu. Kemungkinan komentar itu disembunyiin TikTok (masuk bagian komentar yang dilipat) atau udah dihapus, jadi gak bisa diambil.');
     }
+    if (letak?.letak === 'balasan') return sttScraptikBalasan(vid, letak.induk, cid);
+    // Kalau tikwm udah mastiin ada di komentar utama, cari sampai sejauh tikwm nyari.
+    const { hit, induk } = await sttScraptikUtama(vid, cid, letak?.letak === 'utama' ? STT_TIKWM_HAL_MAKS : STT_HAL_MAKS);
+    if (hit || letak?.letak === 'utama') return hit;
+    // tikwm error: tebak di balasan dari beberapa komentar yang punya balasan.
     if (induk.length && onCariBalasan) await onCariBalasan();
-    induk.sort((a, b) => b.reply_comment_total - a.reply_comment_total);
     for (const p of induk.slice(0, STT_INDUK_MAKS)) {
-        let rc = 0;
-        for (let hal = 0; hal < 2; hal++) {
-            const d = await sttScraptik({ commentReplies_commentId: p.cid, commentReplies_awemeId: vid, commentReplies_count: 50, ...(rc ? { commentReplies_cursor: rc } : {}) });
-            sttIngat(d.comments);
-            const hit = (d.comments || []).find(c => c.cid === cid);
-            if (hit) return hit;
-            if (!d.has_more || d.cursor === undefined || d.cursor === rc) break;
-            rc = d.cursor;
-        }
+        const h = await sttScraptikBalasan(vid, p, cid, 2);
+        if (h) return h;
     }
     return null;
 }
